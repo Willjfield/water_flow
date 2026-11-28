@@ -1,5 +1,6 @@
 import { type Grid, type TileRef, tilesCovering, wrapX } from './grid';
 
+/** Mapterhorn global DEM: 512 px WebP tiles, Terrarium-encoded (see DEM_FS for the decoding). */
 export const MAPTERHORN_URL = 'https://tiles.mapterhorn.com/{z}/{x}/{y}.webp';
 export const MAPTERHORN_TILESIZE = 512;
 /** Highest zoom requested; missing tiles fall back to their parent. */
@@ -13,6 +14,7 @@ export interface DemTile {
   image: ImageBitmap;
 }
 
+/** LRU of tile fetches keyed by z/x/y: a Map iterates in insertion order, so hits are re-inserted and the oldest evicted. */
 const cache = new Map<string, Promise<ImageBitmap | null>>();
 const CACHE_LIMIT = 256;
 
@@ -26,6 +28,7 @@ function fetchOne(t: TileRef): Promise<ImageBitmap | null> {
       .then(async (r) => {
         if (r.status === 404) return null;
         if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        // keep the raw bytes: premultiplying or colour-managing would corrupt the encoded elevations
         return createImageBitmap(await r.blob(), { premultiplyAlpha: 'none', colorSpaceConversion: 'none' });
       })
       .catch(() => {
@@ -42,6 +45,7 @@ function fetchOne(t: TileRef): Promise<ImageBitmap | null> {
   return p;
 }
 
+/** Overzoom: walk up the ancestors of a missing tile until one exists; its pixels are later stretched over `req`. */
 async function fetchWithFallback(req: TileRef): Promise<DemTile | null> {
   let t = req;
   for (;;) {
@@ -54,10 +58,12 @@ async function fetchWithFallback(req: TileRef): Promise<DemTile | null> {
 
 /** DEM zoom whose pixel size best matches the grid cell size. */
 export function demZoomFor(g: Grid): number {
+  // a zoom-z tile covers 2^-z mercator units in 512 px, so its pixels match the cell when 2^-z / 512 = cell
   const z = Math.round(Math.log2(1 / (g.cell * MAPTERHORN_TILESIZE)));
   return Math.max(0, Math.min(MAPTERHORN_MAXZOOM, z));
 }
 
+/** Fetch every DEM tile covering the grid (with overzoom fallback); `missing` counts tiles with no data at all. */
 export async function loadDem(g: Grid): Promise<{ tiles: DemTile[]; zoom: number; missing: number }> {
   const zoom = demZoomFor(g);
   const reqs = tilesCovering(g, zoom);
@@ -71,6 +77,7 @@ export type DemSampler = (mx: number, my: number) => number;
 
 const decoded = new WeakMap<ImageBitmap, ImageData>();
 
+/** Used on the CPU by the bridge/channel override; each tile image is decoded to pixels once and memoised. */
 export function demSampler(tiles: DemTile[]): DemSampler | null {
   if (!tiles.length) return null;
   const n = Math.pow(2, tiles[0].req.z);
@@ -87,6 +94,7 @@ export function demSampler(tiles: DemTile[]): DemSampler | null {
     byReq.set(`${t.req.x}/${t.req.y}`, { src: t.src, img });
   }
   return (mx, my) => {
+    // find the requested tile containing the point, then sample its (possibly ancestor) source pixels
     const e = byReq.get(`${Math.floor(mx * n)}/${Math.floor(my * n)}`);
     if (!e) return NaN;
     const { width: w, height: h, data } = e.img;
@@ -95,7 +103,7 @@ export function demSampler(tiles: DemTile[]): DemSampler | null {
     const i = Math.floor(u), j = Math.floor(v), fu = u - i, fv = v - j;
     const at = (x: number, y: number) => {
       const k = (Math.min(h - 1, Math.max(0, y)) * w + Math.min(w - 1, Math.max(0, x))) * 4;
-      return data[k] * 256 + data[k + 1] + data[k + 2] / 256 - 32768;
+      return data[k] * 256 + data[k + 1] + data[k + 2] / 256 - 32768;  // Terrarium
     };
     const top = at(i, j) * (1 - fu) + at(i + 1, j) * fu;
     const bot = at(i, j + 1) * (1 - fu) + at(i + 1, j + 1) * fu;

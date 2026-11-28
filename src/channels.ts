@@ -37,9 +37,11 @@ type Pt = [number, number];
 export function buildBedOverride(g: Grid, tiles: { t: TileRef; f: ObstacleFeature[] }[], dem: DemSampler, demZoom: number): BedOverride {
   const { nx, ny } = g;
   const bed = new Float32Array(nx * ny).fill(NO_OVERRIDE);
+  // elevation at a point given in (fractional) cell coordinates
   const demAt = (cx: number, cy: number) => dem(g.x0 + cx * g.cell, g.y0 + cy * g.cell);
   const lineWidthM = (f: ObstacleFeature) => f.width ?? ruleFor(f.kind === 'bridge' ? 'road' : f.kind, f.cls)?.width ?? 2;
 
+  // every ring/line of the water-related features, converted to cell coordinates
   const parts: { f: ObstacleFeature; pts: Pt[] }[] = [];
   for (const { t, f: feats } of tiles) {
     const { ox, oy, size } = tileInCells(g, t);
@@ -51,6 +53,8 @@ export function buildBedOverride(g: Grid, tiles: { t: TileRef; f: ObstacleFeatur
   }
 
   // ---- 1. waterway burn
+  // Densify each line to half-cell steps, sample the DEM along it, then walk downstream keeping a running minimum
+  // (never more than MAX_CUT_M below the local DEM) and stamp it as a disc of the waterway's half-width.
   let burned = 0;
   for (const { f, pts } of parts) {
     if (f.kind !== 'waterway' || f.type !== 2 || pts.length < 2) continue;
@@ -64,11 +68,13 @@ export function buildBedOverride(g: Grid, tiles: { t: TileRef; f: ObstacleFeatur
     }
     xs.push(pts[pts.length - 1][0]); ys.push(pts[pts.length - 1][1]);
     const e = xs.map((x, i) => demAt(x, ys[i]));
+    // direction check: compare the lowest ground in the first and last quarter of the line
     const quart = Math.max(1, Math.floor(e.length / 4));
     const minOf = (a: number[]) => a.reduce((m, v) => (v < m ? v : m), Infinity);
     const head = minOf(e.slice(0, quart)), tail = minOf(e.slice(-quart));
     // only judge direction when both ends have DEM coverage
     if (Number.isFinite(head) && Number.isFinite(tail) && tail > head + REVERSE_THRESHOLD_M) { xs.reverse(); ys.reverse(); e.reverse(); }
+    // a disc every r/2 cells overlaps its neighbours enough to leave no gaps
     const stampEvery = Math.max(1, Math.floor(r / 2 / step));
     let z = Infinity, cut = false;
     for (let i = 0; i < e.length; i++) {
@@ -81,6 +87,8 @@ export function buildBedOverride(g: Grid, tiles: { t: TileRef; f: ObstacleFeatur
   }
 
   // ---- 2. bridge fill
+  // Paint water (red) and bridges widened by a margin (green) additively ('lighter'): yellow pixels are bridge over
+  // water. Each 4-connected yellow patch is lowered to the lowest bed of the plain water cells bordering it.
   const canvas = new OffscreenCanvas(nx, ny);
   const ctx = canvas.getContext('2d', { willReadFrequently: true })!;
   ctx.fillStyle = '#000';
@@ -88,6 +96,8 @@ export function buildBedOverride(g: Grid, tiles: { t: TileRef; f: ObstacleFeatur
   ctx.globalCompositeOperation = 'lighter';
   ctx.lineCap = 'round';
   ctx.lineJoin = 'round';
+  // DEM pixel size in metres (metres per mercator unit / DEM pixels per mercator unit): the DEM smears a deck over
+  // about one pixel, so the margin grows by that much
   const demPxM = (g.dx / g.cell) / (512 * Math.pow(2, demZoom));
   const marginCells = (BRIDGE_MARGIN_M + demPxM) / g.dx;
   let anyBridge = false;
@@ -125,6 +135,7 @@ export function buildBedOverride(g: Grid, tiles: { t: TileRef; f: ObstacleFeatur
       comp.push(s0);
       seen[s0] = 1;
       let level = Infinity;
+      // breadth-first flood fill of the patch, collecting the lowest bordering water level (burned bed if lower)
       for (let k = 0; k < comp.length; k++) {
         const c = comp[k], cx = c % nx, cy = (c - cx) / nx;
         for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
@@ -151,6 +162,7 @@ export function buildBedOverride(g: Grid, tiles: { t: TileRef; f: ObstacleFeatur
   return { bed, burned, bridges };
 }
 
+/** Lower every cell whose centre lies within r of (cx, cy) to at most z. */
 function stampDisc(bed: Float32Array, nx: number, ny: number, cx: number, cy: number, r: number, z: number) {
   const x0 = Math.max(0, Math.floor(cx - r)), x1 = Math.min(nx - 1, Math.ceil(cx + r));
   const y0 = Math.max(0, Math.floor(cy - r)), y1 = Math.min(ny - 1, Math.ceil(cy + r));

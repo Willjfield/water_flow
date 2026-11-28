@@ -13,6 +13,7 @@ setWorkerUrl(workerUrl);
 const BASEMAP = 'style_aerial.json'
 //const BASEMAP = 'https://tiles.openfreemap.org/styles/positron';
 
+/** Shared, mutable simulation settings: the UI writes them and WaterLayer reads them every frame. */
 const params: SimParams = {
   mode: 'rain',
   rainMmPerHr: 100,
@@ -46,6 +47,7 @@ const localSources: Promise<ObstacleSource[]> = fetch(`${import.meta.env.BASE_UR
   .catch(() => []);
 let ofm: Promise<ObstacleSource> | null = null;
 
+/** Pick the obstacle source for a grid: a local archive that fully covers it, else OpenFreeMap (per the mode). */
 async function resolveObstacleSource(g: Grid): Promise<ObstacleSource | null> {
   if (obstacleMode === 'off') return null;
   if (obstacleMode !== 'openfreemap') {
@@ -71,6 +73,8 @@ map.addControl(new ScaleControl({ unit: 'metric' }), 'bottom-right');
 const layer = new WaterLayer(params, resolveObstacleSource);
 layer.onError = (msg) => showError(msg);
 
+// Once the style is loaded: add the DEM source (hillshade if the style has none), the water layer, and the
+// GeoJSON overlay that outlines the pour brush / box.
 map.on('load', () => {
   map.setProjection({ type: 'mercator' });
   if (!map.getSource('mapterhorn')) map.addSource('mapterhorn', {
@@ -100,6 +104,8 @@ map.on('load', () => {
 });
 
 // ------------------------------------------------------------ pouring
+// In Pour mode, holding the mouse sets layer.pourAt; in Box mode a drag draws boxDraft, which becomes layer.pourBox
+// on release. Map panning is disabled in both, so drags go to the tools.
 const canvas = map.getCanvasContainer();
 let pouring = false;
 let hoverAt: LngLat | null = null;
@@ -174,6 +180,7 @@ map.on('touchend', () => { pointerUp(); hoverAt = null; updateBrush(); });
 // ------------------------------------------------------------ UI
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 
+/** Bind a range input to a numeric param; `log` maps the slider position 0..1 logarithmically between min and max. */
 function bindRange(id: string, key: keyof SimParams, fmt: (v: number) => string, opts: { log?: boolean; onChange?: () => void } = {}) {
   const input = $<HTMLInputElement>(id);
   const out = $<HTMLOutputElement>(`${id}-val`);
@@ -193,6 +200,7 @@ function bindRange(id: string, key: keyof SimParams, fmt: (v: number) => string,
   out.textContent = fmt(params[key] as number);
 }
 
+/** Bind a checkbox to a boolean param. */
 function bindCheck(id: string, key: keyof SimParams, onChange?: () => void) {
   const input = $<HTMLInputElement>(id);
   input.checked = params[key] as boolean;
@@ -239,6 +247,7 @@ $<HTMLSelectElement>('obstacles').addEventListener('change', (e) => {
   obstacleMode = (e.target as HTMLSelectElement).value as ObstacleMode;
   layer.reloadObstacles();
 });
+// any <option value> is stored as-is; WaterLayer.draw picks the program from it
 $<HTMLSelectElement>('look').value = params.look;
 $<HTMLSelectElement>('look').addEventListener('change', (e) => {
   params.look = (e.target as HTMLSelectElement).value as SimParams['look'];
@@ -257,12 +266,15 @@ pauseBtn.addEventListener('click', () => {
 });
 $<HTMLButtonElement>('reset').addEventListener('click', () => layer.reset());
 $<HTMLButtonElement>('clearbox').addEventListener('click', () => { layer.pourBox = null; updateBrush(); });
+// keyboard shortcuts, ignored while typing in a form control
 window.addEventListener('keydown', (e) => {
   if ((e.target as HTMLElement).tagName === 'INPUT' || (e.target as HTMLElement).tagName === 'SELECT') return;
   if (e.key === 'p') setMode(({ rain: 'pour', pour: 'box', box: 'rain' } as const)[params.mode]);
   if (e.key === ' ') { e.preventDefault(); pauseBtn.click(); }
   if (e.key === 'r') layer.reset();
 });
+// Help tooltips: each label with data-tip gets a focusable "?" icon; the text is also attached as a hidden
+// description for screen readers.
 const tooltip = $('tooltip');
 const hideTooltip = () => (tooltip.hidden = true);
 window.addEventListener('keydown', (e) => e.key === 'Escape' && hideTooltip());
@@ -304,6 +316,7 @@ document.querySelectorAll<HTMLLabelElement>('label[data-tip]').forEach((el, i) =
 });
 $('panel-toggle').addEventListener('click', () => $('panel').classList.toggle('collapsed'));
 
+// stats panel, refreshed on every readback and at 4 Hz
 const statsEl = $('stats');
 const fmtVol = (v: number) => (v > 1e6 ? `${(v / 1e6).toFixed(2)} Mm³` : v > 1e3 ? `${(v / 1e3).toFixed(1)} k m³` : `${v.toFixed(1)} m³`);
 const fmtTime = (s: number) => (s < 120 ? `${s.toFixed(0)} s` : s < 7200 ? `${(s / 60).toFixed(1)} min` : `${(s / 3600).toFixed(2)} h`);

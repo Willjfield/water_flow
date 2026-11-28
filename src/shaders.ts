@@ -2,7 +2,20 @@
 // rows increase southward (mercator y). Face fluxes are stored per cell:
 // state.g = qx through the cell's east face (+ = eastward),
 // state.b = qy through the cell's south face (+ = southward). Units m^2/s.
+//
+// Texture channel packing:
+//   state     RGBA32F ping-pong  r = water depth h (m), g = qx (east face), b = qy (south face), a = unused (passed through)
+//   bed       RGBA32F            r = effective bed elevation z (m): DEM, lowered by the bridge/channel override,
+//                                    plus the obstacle dz; g = blocked (0/1); b = Manning n (s/m^(1/3));
+//                                a = raw DEM elevation (m), kept so overlays and the sea sink see the unmodified ground
+//   foam      R16F ping-pong     r = foam amount 0..1 (linear filtering, so it can be sampled between cells)
+//   particles RGBA32F ping-pong  xy = position in cells, z = age in frames, w = speed (m/s) at the last update
+//
+// Simulation passes (FLUX_FS, DEPTH_FS, REDUCE_FS, ...) draw a full-screen triangle into a grid-sized target, so
+// each fragment is one cell and gl_FragCoord.xy - 0.5 is its (i, j). Display passes (WATER_*) draw the grid quad
+// through the map's projection and look cells up from the interpolated v_cell.
 
+/** Common preamble: GLSL ES 3.00, full precision everywhere (depths and fluxes live in 32-bit float targets). */
 const HEAD = /* glsl */ `#version 300 es
 precision highp float;
 precision highp int;
@@ -15,6 +28,10 @@ layout(location = 0) in vec2 a_pos;
 void main() { gl_Position = vec4(a_pos, 0.0, 1.0); }
 `;
 
+/**
+ * Shared by every pass that reads the simulation: the state and bed samplers, the grid size, gravity, a bounds test
+ * and unfiltered texel accessors S() (state) and B() (bed).
+ */
 const CELL_HELPERS = /* glsl */ `
 uniform sampler2D u_state;
 uniform sampler2D u_bed;
@@ -24,6 +41,7 @@ bool inside(ivec2 c) { return c.x >= 0 && c.y >= 0 && c.x < u_size.x && c.y < u_
 vec4 S(ivec2 c) { return texelFetch(u_state, c, 0); }
 vec4 B(ivec2 c) { return texelFetch(u_bed, c, 0); }
 // cell-centred velocity: average of the fluxes on both faces of each axis, over depth s.r
+// (the west/north face fluxes live in the neighbouring cells; at the grid edge the cell's own east/south flux is reused)
 vec2 cellVel(ivec2 c, vec4 s) {
   float qW = inside(c - ivec2(1, 0)) ? S(c - ivec2(1, 0)).g : s.g;
   float qN = inside(c - ivec2(0, 1)) ? S(c - ivec2(0, 1)).b : s.b;
@@ -31,7 +49,11 @@ vec2 cellVel(ivec2 c, vec4 s) {
 }
 `;
 
-/** Draws one Terrarium tile (possibly an overzoomed parent) into the R32F elevation target. */
+/**
+ * Draws one Terrarium tile (possibly an overzoomed parent) into the R32F elevation target.
+ * a_pos is the unit quad; it is scaled to the requested tile's footprint in cells and mapped to clip space so that
+ * framebuffer row j is grid row j. Tiles partly outside the grid are simply clipped.
+ */
 export const DEM_VS = `${HEAD}
 layout(location = 0) in vec2 a_pos;
 uniform vec2 u_origin;   // requested tile origin in cells
@@ -43,6 +65,13 @@ void main() {
 }
 `;
 
+/**
+ * Terrarium decoding: elevation (m) = R * 256 + G + B / 256 - 32768, with R, G, B the raw bytes.
+ * The tile texture is uploaded without premultiplication or colour-space conversion and sampled NEAREST: the four
+ * neighbouring pixels are decoded first and then interpolated bilinearly, because interpolating the encoded bytes
+ * would mix the high and low bytes. When the requested tile was missing, u_srcOrigin/u_srcExtent describe the ancestor
+ * tile that was fetched instead (overzoom), so its pixels are stretched over the smaller requested footprint.
+ */
 export const DEM_FS = `${HEAD}
 uniform sampler2D u_tile;
 uniform vec2 u_srcOrigin;  // origin of the tile actually fetched, in cells
@@ -54,6 +83,7 @@ float dec(ivec2 p, ivec2 n) {
 }
 void main() {
   ivec2 n = textureSize(u_tile, 0);
+  // cell centre -> source tile pixel coordinates; -0.5 so integer values land on pixel centres
   vec2 tp = (gl_FragCoord.xy - u_srcOrigin) / u_srcExtent * vec2(n) - 0.5;
   ivec2 i = ivec2(floor(tp));
   vec2 f = tp - floor(tp);
@@ -63,7 +93,13 @@ void main() {
 }
 `;
 
-/** bed = (effective bed z, blocked, manning n, raw DEM) */
+/**
+ * bed = (effective bed z, blocked, manning n, raw DEM)
+ * Combines the DEM, the bridge/channel override (channels.ts) and the obstacle raster (obstacles.ts) once per grid or
+ * whenever an input changes. The override is absolute elevation and can only lower the bed, by at most u_maxCut.
+ * Obstacle raster bytes: R >= 128 blocks the cell; G = 128 + dz / 0.05 (so dz spans about +-6.4 m in 5 cm steps);
+ * B = Manning n * 1000, with 0 meaning "use the background n from the slider".
+ */
 export const BED_FS = `${HEAD}
 uniform sampler2D u_dem;
 uniform sampler2D u_obs;
@@ -85,7 +121,16 @@ void main() {
 }
 `;
 
-/** Local-inertial momentum update (Bates 2010 / de Almeida 2012 q-centred scheme). */
+/**
+ * Local-inertial momentum update (Bates 2010 / de Almeida 2012 q-centred scheme).
+ * Each fragment updates the two faces it owns (east -> state.g, south -> state.b). Per face:
+ *   q_avg  = theta * q + (1 - theta) / 2 * (q_up + q_down)          (de Almeida smoothing of the old flux)
+ *   q_new  = (q_avg - g * h_f * dt * (eta1 - eta0) / dx) / (1 + g * dt * n^2 * |q| / h_f^(7/3))
+ * where eta = h + z is the water surface, h_f = max(eta0, eta1) - max(z0, z1) the depth of water that can cross the
+ * face, and n the face-averaged Manning roughness. The friction term sits in the denominator (semi-implicit), which
+ * keeps very shallow flow stable. theta = 0.8 adds a little diffusion that suppresses checkerboard oscillations.
+ * Faces touching a blocked cell carry no flux. Depth itself is not changed here; DEPTH_FS applies the new fluxes.
+ */
 export const FLUX_FS = `${HEAD}
 ${CELL_HELPERS}
 uniform float u_dt;
@@ -94,10 +139,15 @@ uniform float u_theta;
 uniform float u_vmax;
 out vec4 o;
 
+// Open boundary: water leaves through the grid edge at the shallow-water wave speed, h * sqrt(g h) (m^2/s),
+// subject to the same 1/4-of-the-cell positivity limit as interior faces.
 float outfall(float h, float lim) { return h < 1e-4 ? 0.0 : min(h * sqrt(G * h), h * lim); }
 
+// Face between c0 and its east or south neighbour c1. q is the face's current flux; qUp/qDown are the fluxes on the
+// previous and next faces along the same axis (for theta averaging).
 float faceFlux(ivec2 c0, ivec2 c1, float q, float qUp, float qDown) {
   vec4 s0 = S(c0), b0 = B(c0);
+  // q * dt / dx is the depth moved by one step, so |q| <= h * lim moves at most h / 4
   float lim = 0.25 * u_dx / u_dt;
   if (b0.g > 0.5) return 0.0;
   if (!inside(c1)) return outfall(s0.r, lim);
@@ -110,6 +160,7 @@ float faceFlux(ivec2 c0, ivec2 c1, float q, float qUp, float qDown) {
   float qa = u_theta * q + 0.5 * (1.0 - u_theta) * (qUp + qDown);
   float qn = (qa - G * hf * u_dt * (eta1 - eta0) / u_dx)
            / (1.0 + G * u_dt * n * n * abs(q) / pow(hf, 7.0 / 3.0));
+  // cap the face velocity (q / h_f) at u_vmax as a safety net against spikes on steep wet/dry fronts
   qn = clamp(qn, -u_vmax * hf, u_vmax * hf);
   // positivity: a face may drain at most 1/4 of its upwind cell per step
   return qn > 0.0 ? min(qn, s0.r * lim) : max(qn, -s1.r * lim);
@@ -119,6 +170,8 @@ void main() {
   ivec2 c = ivec2(gl_FragCoord.xy);
   vec4 s = S(c);
   ivec2 ex = ivec2(1, 0), ey = ivec2(0, 1);
+  // for this cell's east face the neighbouring x-faces are its west face (stored in c - ex) and the east face of
+  // c + ex; likewise for the south face in y. Missing neighbours at the edge reuse the face's own flux.
   float qxW = inside(c - ex) ? S(c - ex).g : s.g;
   float qxE = inside(c + ex) ? S(c + ex).g : s.g;
   float qyN = inside(c - ey) ? S(c - ey).b : s.b;
@@ -129,7 +182,13 @@ void main() {
 }
 `;
 
-/** Continuity update + sources/sinks. */
+/**
+ * Continuity update + sources/sinks, using the fluxes FLUX_FS just wrote:
+ *   h_new = h + dt / dx * (q_west_in - q_east_out + q_north_in - q_south_out) + dt * (sources - infiltration)
+ * Inflow through the west/north faces is the neighbour's east/south flux; at the west/north grid edge there is no
+ * neighbour, so the face takes the same open-boundary outflow FLUX_FS uses on the east/south edges (negated, since
+ * it points out of the grid). Fluxes are passed through unchanged.
+ */
 export const DEPTH_FS = `${HEAD}
 ${CELL_HELPERS}
 uniform float u_dt;
@@ -152,6 +211,7 @@ void main() {
   float h = s.r + u_dt / u_dx * (qW - s.g + qN - s.b);
   float src = u_rain;
   if (u_pour.w > 0.0) {
+    // full rate out to 0.6 of the brush radius, then a smooth falloff to zero at the radius
     float d = distance(vec2(c) + 0.5, u_pour.xy);
     src += u_pour.w * (1.0 - smoothstep(0.6 * u_pour.z, u_pour.z, d));
   }
@@ -159,13 +219,21 @@ void main() {
     vec2 p = vec2(c) + 0.5;
     if (all(greaterThanEqual(p, u_box.xy)) && all(lessThanEqual(p, u_box.zw))) src += u_boxRate;
   }
+  // infiltration is a constant loss rate; the max() below stops it taking a cell below zero
   h += u_dt * (src - u_infil);
+  // blocked cells never hold water; the sea sink drains cells whose raw DEM is at or below sea level
   if (b.g > 0.5 || (u_seaSink > 0.5 && b.a <= 0.0)) h = 0.0;
   o = vec4(max(h, 0.0), s.g, s.b, s.a);
 }
 `;
 
-/** 4x4 block reduction: (max wave speed, max depth, sum depth, wet cell count). */
+/**
+ * 4x4 block reduction: (max wave speed, max depth, sum depth, wet cell count).
+ * Run as a pyramid: each level shrinks the previous one by 4 in each axis (ceil) until a single texel holds the
+ * totals for the whole grid. The first level (u_first = 1) reads the state texture and turns each cell into
+ * (sqrt(g h) + |u|, h, h, wet); later levels combine their inputs with max, max, sum, sum.
+ * |u| is the larger of the two face fluxes over depth, a cheap per-cell speed estimate for the CFL limit.
+ */
 export const REDUCE_FS = `${HEAD}
 uniform sampler2D u_src;
 uniform ivec2 u_srcSize;
@@ -189,7 +257,14 @@ void main() {
 }
 `;
 
-/** Carry water state from the previous grid to a new one (aligned power-of-two cells). */
+/**
+ * Carry water state from the previous grid to a new one (aligned power-of-two cells).
+ * Because both grids are snapped to power-of-two mercator cells, each new cell covers either part of one old cell
+ * (u_scale <= 1, zooming in or panning: copy that cell) or exactly k x k old cells (u_scale = k > 1, zooming out:
+ * average them, which conserves volume). Fluxes are per unit width, so they are copied/averaged the same way; they
+ * only approximately match the new faces, which the momentum update corrects within a few steps. Cells outside the
+ * old grid start dry.
+ */
 export const RESAMPLE_FS = `${HEAD}
 uniform sampler2D u_old;
 uniform ivec2 u_oldSize;
@@ -222,6 +297,13 @@ void main() {
 }
 `;
 
+/**
+ * Advects the flow-tracer particles, one texel per particle (see the channel packing at the top). Positions move by
+ * the cell-centred velocity times u_advect, so one frame covers the simulated time that elapsed; the step is clamped
+ * to 1.5 cells so a particle can't skip across a cell or an obstacle. A particle respawns at a random cell, with a
+ * random age in [0, maxAge / 2) and speed 0 (invisible until it next moves), when it leaves the grid, grows too
+ * old, or sits in water shallower than u_minDepth or slower than 1 mm/s.
+ */
 export const PARTICLE_UPDATE_FS = `${HEAD}
 ${CELL_HELPERS}
 uniform sampler2D u_particles;
@@ -230,6 +312,7 @@ uniform float u_minDepth;
 uniform float u_seed;
 uniform float u_maxAge;
 out vec4 o;
+// cheap 2D -> [0, 1) hash (Dave Hoskins' hash12), seeded per frame through u_seed
 float hash(vec2 p) {
   vec3 p3 = fract(vec3(p.xyx) * 0.1031);
   p3 += dot(p3, p3.yzx + 33.33);
@@ -260,7 +343,14 @@ void main() {
 }
 `;
 
-/** Each particle is a soft streak along the local flow, longer and wider the faster the water moves. */
+/**
+ * Each particle is a soft streak along the local flow, longer and wider the faster the water moves.
+ * Attribute-less: draw 6 vertices per particle; gl_VertexID / 6 picks the particle texel and gl_VertexID % 6 the
+ * corner of its two triangles. The streak is built in screen pixels so its size doesn't depend on zoom or pitch:
+ * the head (particle position) and a point one cell back along the flow are projected, giving the on-screen flow
+ * axis; the quad then extends `len` pixels behind the head and `wid` pixels to each side (plus `wid` past both ends
+ * for rounded caps). v_cell maps each vertex back into cell space so the fragment shader can test the water below.
+ */
 export const PARTICLE_VS = `${HEAD}
 ${CELL_HELPERS}
 uniform sampler2D u_particles;
@@ -273,15 +363,17 @@ uniform float u_density;  // dims the streaks when all particles crowd into a sm
 out float v_alpha;
 out vec2 v_uv;
 out vec2 v_cell;
+// quad corners: x = 0 at the tail, 1 at the head; y = -1 / +1 across the streak
 const vec2 Q[6] = vec2[6](vec2(0, -1), vec2(1, -1), vec2(0, 1), vec2(0, 1), vec2(1, -1), vec2(1, 1));
 void main() {
   ivec2 n = textureSize(u_particles, 0);
   int id = gl_VertexID / 6;
   vec4 p = texelFetch(u_particles, ivec2(id % n.x, id / n.x), 0);
   float age = p.z / u_maxAge;
+  // brighter when faster; fade in over the first 10% of the particle's life and out over the last 20%
   v_alpha = p.w > 0.0 ? clamp(0.25 + p.w / 1.5, 0.0, 1.0) * smoothstep(0.0, 0.1, age) * (1.0 - smoothstep(0.8, 1.0, age)) : 0.0;
   v_alpha *= u_density;
-  if (v_alpha <= 0.0) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }
+  if (v_alpha <= 0.0) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }  // outside the clip volume: culled
   ivec2 pc = clamp(ivec2(floor(p.xy)), ivec2(0), u_size - 1);
   vec4 s = S(pc);
   vec2 v = s.r > 1e-3 ? cellVel(pc, s) : vec2(0.0);
@@ -298,10 +390,12 @@ void main() {
   float along = mix(-len, 0.0, q.x) + (2.0 * q.x - 1.0) * wid;
   v_cell = p.xy + dir * along / max(length(d), 1e-4);
   vec2 px = hs + ax * along + vec2(-ax.y, ax.x) * q.y * wid;
+  // back to clip space at the head's depth and w, so the streak stays put under the map's perspective
   gl_Position = vec4(px / (0.5 * u_viewport) * head.w, head.z, head.w);
 }
 `;
 
+/** Premultiplied white streak; pixels over cells shallower than the Show depth cutoff are dropped. */
 export const PARTICLE_FS = `${HEAD}
 in float v_alpha;
 in vec2 v_uv;
@@ -341,10 +435,14 @@ void main() {
   vec4 s = S(c);
   if (s.r < u_minDepth) { o = vec4(0.0); return; }
   vec2 v = vel(c);
+  // semi-Lagrangian advection: fetch the foam from where this water was u_dt ago (bilinear, the texture is LINEAR)
   float f = texture(u_foam, (vec2(c) + 0.5 - v * u_dt / u_dx) / vec2(u_size)).r;
   float speed = length(v);
+  // Froude number: > 1 is supercritical flow; foam starts forming from 1.5
   float fr = speed / sqrt(G * s.r);
+  // velocity difference (m/s) across the cell in x plus in y: high at jumps, wakes and flow squeezing past obstacles
   float shear = length(vel(c + ivec2(1, 0)) - vel(c - ivec2(1, 0))) + length(vel(c + ivec2(0, 1)) - vel(c - ivec2(0, 1)));
+  // both sources only count where the water is fast (0.3-1 m/s ramp) and not a thin film (3-10 cm ramp)
   float src = (0.6 * smoothstep(1.5, 3.0, fr) + smoothstep(1.0, 3.0, shear)) * smoothstep(0.3, 1.0, speed) * smoothstep(0.03, 0.1, s.r);
   // relax toward 2 * src with an 8 s time constant, so the steady amount doesn't depend on the frame's dt
   float k = exp(-u_dt / 8.0);
@@ -360,6 +458,14 @@ void main() {
  * Pass 0 (blend dst *= src): light from the ground through the water, T = exp(-sigma * h), less what the surface reflects.
  * Pass 1 (premultiplied over): light scattered back by the water body, sky reflection (Schlick Fresnel) and sun glint.
  * Surface normals come from the slope of the water surface (bed + depth), exaggerated so flow structure reads.
+ *
+ * Transmittance model: with Fresnel reflectance F at the view angle and per-channel extinction sigma,
+ *   pass 0 writes trans = T * (1 - F), T = exp(-sigma * h), and the blend (ZERO, SRC_COLOR) leaves map * trans;
+ *   pass 1 adds body * (1 - T) * (1 - F) (light scattered back out of the water column) + sky * F + glint
+ *   with alpha 0, so it is pure additive light (only the obstacle overlay has alpha and covers the map).
+ * Both terms are blended by `cover` (fade-in above the Show depth cutoff); foam replaces both with off-white.
+ * The surface normal adds a flow-map ripple texture (noise anchored to the ground, dragged along the velocity) to
+ * the slope of the water surface. Wet ground at the soaked fringe and under the water is darkened in pass 0.
  */
 export const WATER_REAL_FS = `${HEAD}
 ${CELL_HELPERS}
@@ -379,22 +485,26 @@ uniform float u_time;        // real seconds, so ripples move at the real flow s
 uniform vec2 u_cellOrigin;   // grid origin in world cells (mod 4096), keeps the ripple pattern fixed to the ground
 uniform float u_rippleCells; // ripple wavelength in cells
 out vec4 o;
+// hash on world-anchored cell coordinates; the mod matches u_cellOrigin's wrap so values stay small and exact
 float hash2(vec2 p) {
   p = mod(p, 4096.0);
   vec3 p3 = fract(vec3(p.xyx) * 0.1031);
   p3 += dot(p3, p3.yzx + 33.33);
   return fract((p3.x + p3.y) * p3.z);
 }
+// value noise: smoothstep-interpolated lattice hashes, 0..1
 float vnoise(vec2 x) {
   vec2 i = floor(x), f = fract(x), u = f * f * (3.0 - 2.0 * f);
   return mix(mix(hash2(i), hash2(i + vec2(1, 0)), u.x), mix(hash2(i + vec2(0, 1)), hash2(i + vec2(1, 1)), u.x), u.y);
 }
-float ripples(vec2 x) { return 0.65 * vnoise(x) + 0.35 * vnoise(x * 2.3 + 17.0); }
+float ripples(vec2 x) { return 0.65 * vnoise(x) + 0.35 * vnoise(x * 2.3 + 17.0); }  // two octaves
+// finite-difference gradient of the ripple height field, used to tilt the surface normal
 vec2 rippleGrad(vec2 x) {
   float n0 = ripples(x);
   return vec2(ripples(x + vec2(0.15, 0.0)) - n0, ripples(x + vec2(0.0, 0.15)) - n0) / 0.15;
 }
 float H(ivec2 c) { c = clamp(c, ivec2(0), u_size - 1); return S(c).r; }
+// water surface elevation h + z at c
 float eta(ivec2 c, float fallback) {
   c = clamp(c, ivec2(0), u_size - 1);
   float h = S(c).r;
@@ -402,6 +512,7 @@ float eta(ivec2 c, float fallback) {
   return (h < u_minDepth || B(c).g > 0.5) ? fallback : h + B(c).r;
 }
 void main() {
+  // bilinear depth between cell centres (centres sit at +0.5), so the water's edge is smooth rather than blocky
   vec2 p = v_cell - 0.5;
   ivec2 i = ivec2(floor(p));
   vec2 f = p - floor(p);
@@ -413,6 +524,7 @@ void main() {
 
   vec3 trans = vec3(1.0), add = vec3(0.0);
   if (cover > 0.0) {
+    // central differences of the surface; grid rows run south, so north is -y
     float e0 = S(c).r + B(c).r;
     float dEast = (eta(c + ivec2(1, 0), e0) - eta(c - ivec2(1, 0), e0)) / (2.0 * u_dx);
     float dNorth = -(eta(c + ivec2(0, 1), e0) - eta(c - ivec2(0, 1), e0)) / (2.0 * u_dx);
@@ -426,6 +538,7 @@ void main() {
     vec2 a0 = wp - flow * ph0, a1 = wp - flow * ph1 + 0.37;
     vec2 rg = (rippleGrad(a0) * w0 + rippleGrad(a1) * (1.0 - w0)) * (0.04 + 0.25 * smoothstep(0.05, 1.5, spd));
     vec3 n = normalize(vec3(-dEast * u_slopeGain - rg.x, -dNorth * u_slopeGain - rg.y, 1.0));
+    // Schlick Fresnel with F0 = 0.02 (water); Blinn-Phong glint towards the sun
     float cosV = max(dot(n, u_view), 0.0);
     float F = 0.02 + 0.98 * pow(1.0 - cosV, 5.0);
     vec3 T = exp(-u_sigma * h);
@@ -433,6 +546,7 @@ void main() {
     float glint = pow(max(dot(n, hv), 0.0), 180.0) * 1.2 * max(u_sun.z, 0.0);
     trans = mix(vec3(1.0), T * (1.0 - F), cover);
     add = cover * (u_body * (1.0 - T) * (1.0 - F) + u_sky * F + vec3(glint));
+    // foam is broken up by the same flow-carried ripple noise so it streaks along the current
     float fn = ripples(a0 * 1.7) * w0 + ripples(a1 * 1.7) * (1.0 - w0);
     float foam = cover * 0.8 * smoothstep(0.35, 1.0, texture(u_foam, v_cell / vec2(u_size)).r * (0.5 + fn));
     trans *= 1.0 - 0.85 * foam;
@@ -442,10 +556,12 @@ void main() {
   trans *= mix(1.0, 0.72, damp);
 
   if (u_pass < 0.5) {
+    // multiply pass: rgb is the factor applied to the map underneath
     if (all(greaterThan(trans, vec3(0.999)))) discard;
     o = vec4(trans, 1.0);
     return;
   }
+  // obstacle overlay: red = blocked, orange = bed raised, teal = bed lowered (channels, burned waterways)
   vec4 obs = vec4(0.0);
   if (u_showObs > 0.5) {
     vec4 b = B(c);
@@ -460,6 +576,10 @@ void main() {
 }
 `;
 
+/**
+ * Grid quad for the display passes: a_pos is 0..1 over the grid, v_cell the same point in cells, and u_matrix maps
+ * grid units to clip space (grid -> mercator -> the map's or a terrain tile's clip space).
+ */
 export const WATER_VS = `${HEAD}
 layout(location = 0) in vec2 a_pos;
 uniform mat4 u_matrix;
@@ -471,6 +591,10 @@ void main() {
 }
 `;
 
+/**
+ * "Simple" look: one premultiplied-alpha pass. Bilinear depth -> blue ramp (t = 1 - exp(-h / 0.6 m)), whitened where
+ * the flow is fast, faded in between the Show depth cutoff and 1.5x it, composited over the obstacle overlay.
+ */
 export const WATER_FS = `${HEAD}
 ${CELL_HELPERS}
 in vec2 v_cell;

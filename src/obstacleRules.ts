@@ -11,6 +11,7 @@ export interface Rule { blocked?: boolean; dz?: number; n?: number; width: numbe
 /** `bridge` and `water` don't paint rules; they feed the bed override in channels.ts. */
 export type Kind = 'building' | 'road' | 'barrier' | 'embankment' | 'waterway' | 'bridge' | 'water';
 
+// Roads are slightly raised and smoother than the background.
 const ROAD_DEFAULT: Rule = { dz: 0.15, n: 0.02, width: 6 };
 const ROADS: Record<string, Rule> = {
   motorway: { dz: 0.5, n: 0.016, width: 22 },
@@ -27,6 +28,7 @@ const ROADS: Record<string, Rule> = {
   rail: { dz: 0.6, n: 0.06, width: 5 },
 };
 
+// Walls block outright; low barriers raise the bed; permeable ones (fences, rails, hedges) only add roughness.
 const BARRIERS: Record<string, Rule> = {
   wall: { blocked: true, width: 0.5 },
   city_wall: { blocked: true, width: 2 },
@@ -39,6 +41,7 @@ const BARRIERS: Record<string, Rule> = {
   hedge: { dz: 0.2, n: 0.12, width: 1.5 },
 };
 
+// Waterways lower the bed so they act as channels.
 const WATERWAYS: Record<string, Rule> = {
   river: { dz: -2.0, n: 0.03, width: 15 },
   canal: { dz: -2.0, n: 0.025, width: 10 },
@@ -50,6 +53,7 @@ const WATERWAYS: Record<string, Rule> = {
   culvert: { dz: -0.6, n: 0.02, width: 1.5 },
 };
 
+/** Rule for a feature, or null if it doesn't modify the bed. `*_link` roads fall back to their parent class. */
 export function ruleFor(kind: Kind, cls: string): Rule | null {
   switch (kind) {
     case 'building': return { blocked: true, width: 0 };

@@ -25,13 +25,17 @@ export interface ObstacleSource {
   getTile(t: TileRef, signal?: AbortSignal): Promise<ObstacleFeature[]>;
 }
 
+/**
+ * Decode a Mapbox Vector Tile and keep the features `pick` maps to an obstacle kind/class. Geometry stays in
+ * tile-local integer coordinates (0..extent, usually 4096), converted to cells when rasterised.
+ */
 function decode(buf: ArrayBuffer, pick: (layer: string, props: Record<string, unknown>) => { kind: Kind; cls: string; width?: number } | null) {
   const vt = new VectorTile(new PbfReader(new Uint8Array(buf)));
   const out: ObstacleFeature[] = [];
   for (const [name, layer] of Object.entries(vt.layers)) {
     for (let i = 0; i < layer.length; i++) {
       const f = layer.feature(i);
-      if (f.type === 0) continue;
+      if (f.type === 0) continue;  // unknown geometry; 1 = point, 2 = line, 3 = polygon
       const k = pick(name, f.properties);
       if (!k) continue;
       out.push({ ...k, type: f.type, rings: f.loadGeometry(), extent: layer.extent });
@@ -76,6 +80,7 @@ export async function openFreeMapSource(): Promise<ObstacleSource> {
       const url = tmpl.replace('{z}', String(t.z)).replace('{x}', String(wrapX(t.x, t.z))).replace('{y}', String(t.y));
       const r = await fetch(url, { signal });
       if (!r.ok) return [];
+      // translate OpenMapTiles layers/classes to the obstacle schema; tunnels never obstruct surface flow
       return decode(await r.arrayBuffer(), (layer, p) => {
         const brunnel = p.brunnel as string | undefined;
         if (layer === 'building') return p.hide_3d ? null : { kind: 'building', cls: 'building' };
@@ -102,12 +107,14 @@ export function sourceCovers(src: ObstacleSource, g: Grid): boolean {
   if (!src.bounds) return true;
   const [w, s, e, n] = src.bounds;
   const lon = (x: number) => x * 360 - 180;
+  // inverse Web Mercator
   const lat = (y: number) => (Math.atan(Math.sinh(Math.PI * (1 - 2 * y))) * 180) / Math.PI;
   return lon(g.x0) >= w && lon(gridX1(g)) <= e && lat(g.y0) <= n && lat(gridY1(g)) >= s;
 }
 
 /** Minimum map zoom at which obstacles are rasterised (cells must be ~building scale). */
 export const OBSTACLE_MIN_CELL_M = 12;
+/** Skip rasterising when the grid would need more vector tiles than this. */
 const MAX_TILES = 160;
 
 export interface ObstacleRaster {
@@ -121,6 +128,9 @@ export interface ObstacleRaster {
 /**
  * Rasterise obstacle tiles into an RGBA8 image aligned with the grid:
  * R = 255 blocked, G = 128 + dz/0.05, B = Manning n * 1000 (0 = background).
+ * Tiles come from the source's max zoom. Features are painted kind by kind in PAINT_ORDER with each rule's colour,
+ * so later kinds overwrite earlier ones; canvas antialiasing blends values at feature edges (BED_FS thresholds R at
+ * 128). The bridge/channel override is built from the same features once the DEM sampler is ready.
  */
 export async function rasterizeObstacles(
   g: Grid, src: ObstacleSource, dem: Promise<{ sampler: DemSampler; zoom: number } | null>, signal?: AbortSignal,
@@ -133,6 +143,7 @@ export async function rasterizeObstacles(
 
   const canvas = new OffscreenCanvas(g.nx, g.ny);
   const ctx = canvas.getContext('2d', { willReadFrequently: true })!;
+  // background: not blocked, dz = 0, background roughness
   ctx.fillStyle = 'rgb(0,128,0)';
   ctx.fillRect(0, 0, g.nx, g.ny);
   ctx.lineCap = 'round';
@@ -150,7 +161,7 @@ export async function rasterizeObstacles(
         const gch = Math.max(0, Math.min(255, Math.round(128 + (rule.dz ?? 0) / 0.05)));
         const b = rule.n ? Math.min(255, Math.round(rule.n * 1000)) : 0;
         const color = `rgb(${r},${gch},${b})`;
-        const s = size / f.extent;
+        const s = size / f.extent;  // tile units -> cells
         ctx.beginPath();
         for (const ring of f.rings) {
           ring.forEach((p, i) => {
@@ -163,7 +174,7 @@ export async function rasterizeObstacles(
           ctx.fillStyle = color;
           ctx.fill('evenodd');
         } else if (f.type === 2) {
-          const w = (f.width ?? rule.width) / g.dx;
+          const w = (f.width ?? rule.width) / g.dx;  // metres -> cells
           ctx.strokeStyle = color;
           // blocking lines must stay 8-connected so 4-neighbour flow can't leak through
           ctx.lineWidth = Math.max(w, rule.blocked ? 1.5 : 1);

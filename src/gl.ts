@@ -1,5 +1,6 @@
 export type GL = WebGL2RenderingContext;
 
+/** Compile and link a vertex + fragment shader pair; throws with the info log (and source) on failure. */
 export function compile(gl: GL, vs: string, fs: string): WebGLProgram {
   const mk = (type: number, src: string) => {
     const s = gl.createShader(type)!;
@@ -39,6 +40,7 @@ export class Program {
     if (!this.locs.has(name)) this.locs.set(name, this.gl.getUniformLocation(this.prog, name));
     return this.locs.get(name)!;
   }
+  // chainable uniform setters; the program must be in use (call use() first)
   i(name: string, v: number) { this.gl.uniform1i(this.loc(name), v); return this; }
   f(name: string, v: number) { this.gl.uniform1f(this.loc(name), v); return this; }
   f2(name: string, a: number, b: number) { this.gl.uniform2f(this.loc(name), a, b); return this; }
@@ -46,6 +48,7 @@ export class Program {
   f4(name: string, a: number, b: number, c: number, d: number) { this.gl.uniform4f(this.loc(name), a, b, c, d); return this; }
   i2(name: string, a: number, b: number) { this.gl.uniform2i(this.loc(name), a, b); return this; }
   m4(name: string, m: ArrayLike<number>) { this.gl.uniformMatrix4fv(this.loc(name), false, Float32Array.from(m)); return this; }
+  /** Bind `t` to texture unit `unit` and point sampler uniform `name` at it. */
   tex(name: string, unit: number, t: WebGLTexture) {
     this.gl.activeTexture(this.gl.TEXTURE0 + unit);
     this.gl.bindTexture(this.gl.TEXTURE_2D, t);
@@ -63,6 +66,10 @@ export interface TexOpts {
   data?: ArrayBufferView | null;
 }
 
+/**
+ * 2D texture with clamp-to-edge wrapping and NEAREST filtering unless `filter` says otherwise (simulation textures are
+ * read with texelFetch, so filtering only matters for textures sampled with texture(), like foam).
+ */
 export function createTexture(gl: GL, w: number, h: number, o: TexOpts): WebGLTexture {
   const t = gl.createTexture()!;
   gl.bindTexture(gl.TEXTURE_2D, t);
@@ -71,6 +78,7 @@ export function createTexture(gl: GL, w: number, h: number, o: TexOpts): WebGLTe
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  // rows of 1-byte R or odd-width RGBA8 uploads aren't 4-byte aligned; restore the default afterwards
   gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
   gl.texImage2D(gl.TEXTURE_2D, 0, o.internal, w, h, 0, o.format, o.type, o.data ?? null);
   gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
@@ -102,7 +110,10 @@ export class Target {
   }
 }
 
-/** Two render targets swapped after every pass. */
+/**
+ * Two render targets swapped after every pass. A pass samples `read` and renders into `write` (a texture can't be
+ * both sampled and rendered to in one draw), then swap() makes the new result the next pass's input.
+ */
 export class PingPong {
   a: Target;
   b: Target;
@@ -116,7 +127,7 @@ export class PingPong {
   dispose() { this.a.dispose(); this.b.dispose(); }
 }
 
-/** 4x4 column-major matrix multiply (doubles), a*b. */
+/** 4x4 column-major matrix multiply (doubles), a*b. Doubles keep precision for high-zoom mercator transforms. */
 export function mul4(a: ArrayLike<number>, b: ArrayLike<number>): Float64Array {
   const o = new Float64Array(16);
   for (let c = 0; c < 4; c++)

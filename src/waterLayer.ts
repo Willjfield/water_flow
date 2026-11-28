@@ -7,10 +7,15 @@ import { MAX_CUT_M } from './channels';
 import * as S from './shaders';
 
 export type Mode = 'rain' | 'pour' | 'box';
-export type WaterLook = 'simple' | 'clear' | 'muddy';
+export type WaterLook = 'simple' | 'clear' | 'muddy' | 'contour' | 'ukiyoe' | 'ink';
+/** Two-pass transmittance looks (WATER_REAL_FS). */
+type RealLook = 'clear' | 'muddy';
+/** Single-pass artistic looks, each with its own program. */
+type StyleLook = 'contour' | 'ukiyoe' | 'ink';
+const isRealLook = (l: WaterLook): l is RealLook => l === 'clear' || l === 'muddy';
 
 /** Extinction per metre and deep-water body colour for the realistic looks (extinction exaggerated so depth reads). */
-const LOOKS: Record<Exclude<WaterLook, 'simple'>, { sigma: [number, number, number]; body: [number, number, number] }> = {
+const LOOKS: Record<RealLook, { sigma: [number, number, number]; body: [number, number, number] }> = {
   clear: { sigma: [6.0, 2.0, 1.2], body: [0.02, 0.1, 0.14] },
   muddy: { sigma: [6.0, 7.5, 10.0], body: [0.21, 0.17, 0.1] },
 };
@@ -73,6 +78,8 @@ const MAX_SUBSTEPS = 48;
 const PARTICLE_TEX = 256;
 /** Particle lifetime in frames. */
 const PARTICLE_MAX_AGE = 240;
+/** Depth of each colour band in the Contour look, metres. */
+const CONTOUR_BAND_M = 0.25;
 /** Foam is kept in any wet cell, independent of the Show depth display cutoff. */
 const FOAM_MIN_DEPTH_M = 0.001;
 
@@ -97,6 +104,8 @@ export class WaterLayer implements CustomLayerInterface {
   private gl!: GL;
   // water: Simple look; waterReal: the two-pass Clear/Muddy looks
   private progs!: Record<'dem' | 'bed' | 'flux' | 'depth' | 'reduce' | 'resample' | 'pupdate' | 'pdraw' | 'water' | 'waterReal' | 'foam', Program>;
+  /** one single-pass program per artistic look */
+  private stylized!: Record<StyleLook, Program>;
   /** full-screen triangle for the per-cell simulation passes */
   private triVao!: WebGLVertexArrayObject;
   /** unit quad (0..1) for DEM tiles and the grid-covering water draw */
@@ -180,6 +189,11 @@ export class WaterLayer implements CustomLayerInterface {
       waterReal: P(S.WATER_VS, S.WATER_REAL_FS),
       foam: P(S.FULLSCREEN_VS, S.FOAM_FS),
     };
+    this.stylized = {
+      contour: P(S.WATER_VS, S.WATER_CONTOUR_FS),
+      ukiyoe: P(S.WATER_VS, S.WATER_UKIYOE_FS),
+      ink: P(S.WATER_VS, S.WATER_INK_FS),
+    };
     const vao = (data: number[]) => {
       const v = gl.createVertexArray()!;
       gl.bindVertexArray(v);
@@ -222,6 +236,7 @@ export class WaterLayer implements CustomLayerInterface {
     gl.deleteTexture(this.dummyObs);
     gl.deleteTexture(this.dummyOv);
     Object.values(this.progs ?? {}).forEach((p) => p.dispose());
+    Object.values(this.stylized ?? {}).forEach((p) => p.dispose());
     this.buffers.forEach((b) => gl.deleteBuffer(b));
     gl.deleteBuffer(this.pbo);
   }
@@ -541,7 +556,7 @@ export class WaterLayer implements CustomLayerInterface {
     const pr = this.params;
     // change detection for the draped (terrain) path: anything that alters the drawn image while paused, including
     // the camera angle for the realistic looks (their Fresnel and glint depend on it)
-    const view = pr.look === 'simple' ? '' : `${this.map.getPitch().toFixed(1)}|${this.map.getBearing().toFixed(1)}`;
+    const view = !isRealLook(pr.look) ? '' : `${this.map.getPitch().toFixed(1)}|${this.map.getBearing().toFixed(1)}`;
     const drawKey = `${pr.minDepthM}|${pr.opacity}|${pr.showObstacles}|${pr.particles}|${pr.look}|${view}`;
     const changed = !pr.paused || !!this.pending || !!this.pendingObs || this.clearRequested || this.bedDirty || drawKey !== this.drawKey;
     this.drawKey = drawKey;
@@ -568,7 +583,7 @@ export class WaterLayer implements CustomLayerInterface {
       if (!this.params.paused) simSeconds = this.step(frameDt);
       this.reduceAndRead();
       if (this.params.particles) this.updateParticles(simSeconds);
-      if (pr.look !== 'simple' && simSeconds > 0) this.updateFoam(simSeconds);  // Simple doesn't draw foam
+      if (pr.look !== 'simple' && simSeconds > 0) this.updateFoam(simSeconds);  // every look but Simple draws foam
     } finally {
       gl.bindVertexArray(null);
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
@@ -613,7 +628,7 @@ export class WaterLayer implements CustomLayerInterface {
       this.bindCell(this.progs.water, this.state.read.tex).m4('u_matrix', m).f2('u_gridSize', g.nx, g.ny)
         .f('u_minDepth', pr.minDepthM).f('u_opacity', pr.opacity).f('u_showObs', pr.showObstacles ? 1 : 0);
       gl.drawArrays(gl.TRIANGLES, 0, 6);
-    } else {
+    } else if (isRealLook(pr.look)) {
       const { sigma, body } = LOOKS[pr.look];
       // u_view: unit vector from the ground towards the camera in (east, north, up), from bearing and pitch
       const b = (this.map.getBearing() * Math.PI) / 180, t = (this.map.getPitch() * Math.PI) / 180;
@@ -630,6 +645,13 @@ export class WaterLayer implements CustomLayerInterface {
       gl.drawArrays(gl.TRIANGLES, 0, 6);
       gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
       prog.f('u_pass', 1);
+      gl.drawArrays(gl.TRIANGLES, 0, 6);
+    } else {
+      // artistic looks: one premultiplied-alpha pass, no multiply pass (they don't model light through the water)
+      this.bindCell(this.stylized[pr.look], this.state.read.tex).m4('u_matrix', m).f2('u_gridSize', g.nx, g.ny)
+        .f('u_minDepth', pr.minDepthM).f('u_opacity', pr.opacity).f('u_showObs', pr.showObstacles ? 1 : 0).f('u_dx', g.dx)
+        .tex('u_foam', 2, this.foam!.read.tex).f2('u_cellOrigin', mod(g.x0 / g.cell, 4096), mod(g.y0 / g.cell, 4096))
+        .f('u_bandStep', CONTOUR_BAND_M);
       gl.drawArrays(gl.TRIANGLES, 0, 6);
     }
 

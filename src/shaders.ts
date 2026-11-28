@@ -763,8 +763,9 @@ void main() {
 /**
  * "Ink wash" look: a translucent single-hue wash (paper white -> indigo) so the map shows through like a
  * watercolour. Depth sets the ink density, t = 1 - exp(-h / 0.3 m); settled pools (moderate depth, nearly flat
- * surface) collect extra pigment and fast flow thins it. The wet edge bleeds outward: coverage is computed from the
- * depth averaged over 8 taps around the pixel, jittered by noise so the edge is irregular. Alpha is modulated
+ * surface) collect extra pigment and fast flow thins it. The wet edge bleeds outward: just outside visible water, coverage is
+ * the fraction of 8 taps around the pixel that are at least Show depth deep, with the tap radius jittered by noise
+ * so the edge is irregular. Alpha is modulated
  * +-10% by paper grain, and foam shows as faint soft white blotches. Grain and blotches use noise anchored to the
  * ground (v_cell + u_cellOrigin) so they don't swim when the map pans. Single pass, premultiplied alpha.
  */
@@ -788,15 +789,15 @@ void main() {
   ivec2 c = clamp(ivec2(floor(v_cell)), ivec2(0), u_size - 1);
   vec4 col = obstacleOverlay(c);
 
-  // bleed: average depth over a ring of 8 taps, radius 1.5 cells or 3 px (whichever is larger), jittered by noise
+  // bleed: fraction of 8 taps on a ring (radius 1.5 cells or 3 px, whichever is larger, jittered by noise) that are
+  // at least Show depth deep. Only visible water bleeds outward; a film entirely below the cutoff stays hidden.
   float r = max(1.5, 3.0 * length(fwidth(v_cell))) * (0.6 + 0.8 * vnoise(world * 0.25));
-  float hb = 0.0;
+  float wet = 0.0;
   for (int k = 0; k < 8; k++) {
     float ang = float(k) * 0.7853982;
-    hb += depthAt(v_cell + r * vec2(cos(ang), sin(ang)));
+    wet += step(u_minDepth, depthAt(v_cell + r * vec2(cos(ang), sin(ang))));
   }
-  hb = max(h, hb / 8.0);
-  float cover = smoothstep(0.25 * u_minDepth, 1.25 * u_minDepth, hb);
+  float cover = h >= u_minDepth ? 1.0 : smoothstep(0.0, 0.6, wet / 8.0);
 
   if (cover > 0.0) {
     float t = 1.0 - exp(-h / 0.3);

@@ -1,3 +1,28 @@
+/**
+ * WaterLayer: a MapLibre custom layer that runs the GPU shallow-water simulation and draws it.
+ * Shader maths and texture layouts are documented in shaders.ts; this file is the orchestration.
+ *
+ * Grid lifecycle (async, CPU side):
+ *   rebuild() -> computeGrid() for the view -> fetch DEM tiles + obstacle tiles in parallel ->
+ *   rasterise obstacles -> stash everything in `pending`. GL work isn't done here: it must run on
+ *   MapLibre's context during its frame, so prerender() applies `pending` on the next frame.
+ *
+ * Every frame, prerender() (before MapLibre draws any layer; all GPU sim work goes here):
+ *   1. applyPending      new grid: draw DEM tiles, resample or clear the water, allocate targets
+ *   2. pendingObs        obstacle raster swapped in after a source change
+ *   3. clear             Reset button
+ *   4. computeBed        only when the bed's inputs changed (bedDirty)
+ *   5. step              n substeps of FLUX_FS then DEPTH_FS, n from the CFL limit
+ *   6. reduceAndRead     REDUCE_FS pyramid + async readback of max wave speed / stats
+ *   7. updateParticles   advect tracer particles by the simulated time of this frame
+ *   8. updateFoam        advect + source foam (realistic looks only)
+ * then render() / renderToTerrainTile() -> draw():
+ *   water pass(es) (one "simple" pass, or the two-pass multiply + add realistic look)
+ *   -> particle streaks on top.
+ *
+ * Units: positions in mercator [0, 1] (Grid.x0/y0/cell) or in cells; depths/elevations in metres;
+ * dt in simulated seconds; UI rates (mm/h, mm/s) are converted to m/s before reaching the shaders.
+ */
 import { MercatorCoordinate, type CustomLayerInterface, type CustomRenderMethodInput, type CustomTerrainRenderInput, type LngLat, type Map as MlMap } from 'maplibre-gl';
 import { type GL, PingPong, Program, Target, createTexture, mul4 } from './gl';
 import { type Grid, computeGrid, gridStillValid, tileInCells } from './grid';
@@ -19,8 +44,9 @@ const LOOKS: Record<RealLook, { sigma: [number, number, number]; body: [number, 
   clear: { sigma: [6.0, 2.0, 1.2], body: [0.02, 0.1, 0.14] },
   muddy: { sigma: [6.0, 7.5, 10.0], body: [0.21, 0.17, 0.1] },
 };
-/** Non-negative modulo (JS % keeps the sign of the dividend). */
+// positive modulo (JS % keeps the sign of a)
 const mod = (a: number, n: number) => ((a % n) + n) % n;
+// colour reflected at grazing angles (Fresnel term in WATER_REAL_FS)
 const SKY: [number, number, number] = [0.62, 0.72, 0.85];
 // sun from the north-west at 40 degrees, matching the usual hillshade lighting
 const SUN: [number, number, number] = [-0.5417, 0.5417, 0.6428];
@@ -70,89 +96,70 @@ interface PendingGrid {
 type DemPromise = Promise<{ sampler: DemSampler; zoom: number } | null>;
 
 const G = 9.81;
-/** Courant number: each substep moves the fastest wave at most 0.6 cells. */
+// Courant number: dt = CFL * dx / max wave speed. < 1 is required for the explicit scheme; 0.6 leaves
+// headroom because the wave speed comes from a slightly stale reduction.
 const CFL = 0.6;
-/** Substep cap per frame; when the CFL limit needs more, the sim runs slower than Sim speed (shown in the stats). */
+// cap on substeps per frame; beyond it the sim runs slower than requested rather than dropping frames
 const MAX_SUBSTEPS = 48;
-/** Particle state texture side: 256 x 256 = 65,536 tracer particles. */
-const PARTICLE_TEX = 256;
-/** Particle lifetime in frames. */
-const PARTICLE_MAX_AGE = 240;
-/** Depth of each colour band in the Contour look, metres. */
-const CONTOUR_BAND_M = 0.25;
+const PARTICLE_TEX = 256;  // 256 x 256 = 65536 particles
+const PARTICLE_MAX_AGE = 240;  // frames
+const CONTOUR_BAND_M = 0.25;  // depth of each colour band in the Contour look, metres
 /** Foam is kept in any wet cell, independent of the Show depth display cutoff. */
 const FOAM_MIN_DEPTH_M = 0.001;
 
-/**
- * MapLibre custom layer that owns the GPU simulation and draws it.
- *
- * Grid lifecycle: on load and after the map stops moving, `rebuild()` computes a grid for the view and loads DEM tiles
- * and obstacles asynchronously; the result is parked in `pending` and applied on the next `prerender`, where the GL
- * context is ours to use. Everything GPU-side happens in `prerender` (simulation) and `draw` (display); GL state is
- * shared with MapLibre, so every pass sets the state it needs and the VAO/framebuffer bindings are reset afterwards.
- */
 export class WaterLayer implements CustomLayerInterface {
   readonly id = 'water-sim';
   readonly type = 'custom' as const;
+    // 2D: drawn flat on the map (or draped into terrain tiles), no depth buffer interaction
   readonly renderingMode = '2d' as const;
+    // With 3D terrain on, MapLibre renders draped layers into per-tile textures and caches them; it only
+    // re-renders a custom layer's contribution when this number changes (see the end of prerender()).
   /** bumped every drawn frame so MapLibre re-drapes the water onto 3D terrain */
   terrainTileRevision = 0;
-  /** Display settings of the last frame; a change means the draped terrain tiles must be redrawn even when paused. */
   private drawKey = '';
+    // Signature of every setting that changes the *picture* without changing the water (see prerender()),
+    // so a paused sim can stop repainting yet still update when e.g. the look or the camera tilt changes.
 
   private map!: MlMap;
   private gl!: GL;
-  // water: Simple look; waterReal: the two-pass Clear/Muddy looks
   private progs!: Record<'dem' | 'bed' | 'flux' | 'depth' | 'reduce' | 'resample' | 'pupdate' | 'pdraw' | 'water' | 'waterReal' | 'foam', Program>;
   /** one single-pass program per artistic look */
   private stylized!: Record<StyleLook, Program>;
-  /** full-screen triangle for the per-cell simulation passes */
   private triVao!: WebGLVertexArrayObject;
-  /** unit quad (0..1) for DEM tiles and the grid-covering water draw */
   private quadVao!: WebGLVertexArrayObject;
-  /** no attributes: particles are generated from gl_VertexID */
   private emptyVao!: WebGLVertexArrayObject;
   private buffers: WebGLBuffer[] = [];
 
   private grid: Grid | null = null;
   private demZoom = 0;
-  /** depth + face fluxes (see shaders.ts for the channel packing) */
-  private state: PingPong | null = null;
-  /** raw elevation, R32F */
-  private dem: Target | null = null;
-  /** DEM + override + obstacles, recomputed when an input changes */
-  private bed: Target | null = null;
-  /** obstacle raster (RGBA8) and bed override (R32F); the dummies stand in when there is none */
-  private obsTex: WebGLTexture | null = null;
+  private state: PingPong | null = null;  // water: (h, qx, qy, -)
+  private dem: Target | null = null;  // R32F raw elevation, rebuilt per grid
+  private bed: Target | null = null;  // (effective z, blocked, n, raw DEM)
+  private obsTex: WebGLTexture | null = null;  // RGBA8 obstacle raster, null when obstacles are off
   private dummyObs!: WebGLTexture;
-  private ovTex: WebGLTexture | null = null;
+  private ovTex: WebGLTexture | null = null;  // R32F bridge/channel bed override
   private dummyOv!: WebGLTexture;
   private sampler: DemPromise = Promise.resolve(null);
-  /** reduction pyramid, each level 1/4 the size of the previous, ending at 1 x 1 */
-  private reduce: Target[] = [];
+  private reduce: Target[] = [];  // reduction pyramid, each level 1/4 the size of the last, ending at 1x1
   private particles: PingPong | null = null;
   private foam: PingPong | null = null;
   private readonly t0 = performance.now();
-  /** async stats readback: readPixels into a pixel-pack buffer, fence, read it once the fence signals */
-  private pbo!: WebGLBuffer;
-  private fence: WebGLSync | null = null;
+  private pbo!: WebGLBuffer;  // pixel pack buffer the 1x1 reduction result is copied into
+  private fence: WebGLSync | null = null;  // signals when that copy has finished on the GPU
   private readback = new Float32Array(4);
 
-  private pending: PendingGrid | null = null;
+  private pending: PendingGrid | null = null;  // a finished rebuild(), applied in the next prerender()
   private pendingObs: { grid: Grid; data: ObstacleRaster | null } | null = null;
   private bedDirty = false;
   private clearRequested = false;
   /** Stats no longer describe the water state; keep drawing (even when paused) until a fresh readback lands. */
   private statsDirty = false;
-  /** generation counters: async loads whose generation is stale are dropped */
-  private gen = 0;
+  private gen = 0;  // rebuild generation: results of superseded rebuilds are dropped
   private obsGen = 0;
   private lastFrame = 0;
-  /** max wave speed (m/s) and max depth (m) from the latest readback, used for the CFL limit */
-  private cmax = 0;
-  private hmax = 0;
-  /** last substep length, so dt can only grow gradually */
-  private dtPrev = 0;
+  private cmax = 0;  // max wave speed sqrt(gh) + |u| from the last readback (m/s)
+  private hmax = 0;  // max depth from the last readback (m)
+  private dtPrev = 0;  // previous frame's substep dt, for the growth limiter in step()
   private seed = 0;
   private moveTimer: number | undefined;
 
@@ -170,11 +177,11 @@ export class WaterLayer implements CustomLayerInterface {
     this.map = map;
     if (!(gl instanceof WebGL2RenderingContext)) throw new Error('WebGL2 required');
     this.gl = gl;
+        // WebGL2 can sample float textures, but rendering into RGBA32F/R16F needs this extension.
     if (!gl.getExtension('EXT_color_buffer_float')) {
       this.onError?.('This GPU/browser lacks EXT_color_buffer_float (float render targets); the simulation cannot run.');
       return;
     }
-    // everything is compiled up front so a look switch never stalls on shader compilation
     const P = (vs: string, fs: string) => new Program(gl, vs, fs);
     this.progs = {
       dem: P(S.DEM_VS, S.DEM_FS),
@@ -206,19 +213,22 @@ export class WaterLayer implements CustomLayerInterface {
       gl.bindVertexArray(null);
       return v;
     };
+        // triVao: one oversized triangle covering clip space, for full-screen sim passes (FULLSCREEN_VS);
+        // quadVao: unit square as two triangles, for DEM tiles and the water quad;
+        // emptyVao: no attributes, particles are generated from gl_VertexID.
     this.triVao = vao([-1, -1, 3, -1, -1, 3]);
     this.quadVao = vao([0, 0, 1, 0, 0, 1, 0, 1, 1, 0, 1, 1]);
     this.emptyVao = gl.createVertexArray()!;
-    // neutral obstacle texel: not blocked, dz = 0 (G = 128), background roughness (B = 0)
+        // Stand-ins bound when there's no obstacle raster / override, so BED_FS always has valid samplers:
+        // (0, 128, 0) = not blocked, dz 0, n from the slider; 1e9 = NO_OVERRIDE.
     this.dummyObs = createTexture(gl, 1, 1, { internal: gl.RGBA8, format: gl.RGBA, type: gl.UNSIGNED_BYTE, data: new Uint8Array([0, 128, 0, 255]) });
-    // 1e9 = NO_OVERRIDE: the bed keeps the DEM
     this.dummyOv = createTexture(gl, 1, 1, { internal: gl.R32F, format: gl.RED, type: gl.FLOAT, data: new Float32Array([1e9]) });
-    // one RGBA32F texel: the 1 x 1 top of the reduction pyramid
+        // 16 bytes = one RGBA32F texel; STREAM_READ hints that the GPU writes it and the CPU reads it
     this.pbo = gl.createBuffer()!;
     gl.bindBuffer(gl.PIXEL_PACK_BUFFER, this.pbo);
     gl.bufferData(gl.PIXEL_PACK_BUFFER, 16, gl.STREAM_READ);
     gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
-    // every particle starts older than the max age, so the first update respawns them all at random cells
+        // age = max + 1 makes every particle respawn at a random wet cell on the first update
     const init = new Float32Array(PARTICLE_TEX * PARTICLE_TEX * 4).map((_, i) => (i % 4 === 2 ? PARTICLE_MAX_AGE + 1 : 0));
     this.particles = new PingPong(gl, PARTICLE_TEX, PARTICLE_TEX, init);
 
@@ -241,7 +251,8 @@ export class WaterLayer implements CustomLayerInterface {
     gl.deleteBuffer(this.pbo);
   }
 
-  /** Debounced: rebuild only when the view has left the grid or the cell size changed (or Keep water is off). */
+    // Debounced: rebuild once the map settles. With "keep water" on, the grid is kept as long as it still
+    // covers the view (it has a 25% gutter) at the same cell size; otherwise every move starts afresh.
   private onMoveEnd = () => {
     clearTimeout(this.moveTimer);
     this.moveTimer = window.setTimeout(() => {
@@ -255,14 +266,14 @@ export class WaterLayer implements CustomLayerInterface {
     const grid = computeGrid(this.map, this.params.cellPx);
     this.setStatus('loading elevation…');
     try {
-      // obstacles wait for a CPU elevation sampler built from the same DEM tiles (for the bridge/channel override)
       const demP = loadDem(grid);
       const sampler: DemPromise = demP.then((d) => {
         const s = demSampler(d.tiles);
         return s ? { sampler: s, zoom: d.zoom } : null;
       }).catch(() => null);
       const [dem, obs] = await Promise.all([demP, this.loadObstacles(grid, sampler)]);
-      if (gen !== this.gen) return;  // a newer rebuild started meanwhile
+            // a newer rebuild started while we were fetching: drop this one
+      if (gen !== this.gen) return;
       if (!dem.tiles.length) throw new Error('no Mapterhorn tiles available here');
       this.pending = { grid, dem: dem.tiles, demZoom: dem.zoom, sampler, obs };
       this.setStatus(dem.missing ? `running (${dem.missing} DEM tiles missing)` : 'running');
@@ -284,6 +295,8 @@ export class WaterLayer implements CustomLayerInterface {
   }
 
   private async loadObstacles(grid: Grid, dem: DemPromise): Promise<ObstacleRaster | null> {
+        // The obstacle source may depend on the grid (local archives only cover their bounds), so it is
+        // resolved per grid by main.ts (see resolveObstacleSource there).
     const gen = ++this.obsGen;
     const src = await this.resolveObstacleSource(grid).catch(() => null);
     this.obstacleSource = src;
@@ -322,18 +335,20 @@ export class WaterLayer implements CustomLayerInterface {
 
   // ---------------------------------------------------------------- GPU passes
 
+    /** Run the bound program once per texel of `target` (full-screen triangle, viewport = target size). */
   private fullscreen(target: Target) {
     target.bind();
     this.gl.bindVertexArray(this.triVao);
     this.gl.drawArrays(this.gl.TRIANGLES, 0, 3);
   }
 
-  /** Build the GPU resources for a freshly loaded grid; runs inside prerender. */
+    /**
+     * Switch to a new grid on the GL side: draw the DEM tiles into an R32F target, carry over the water
+     * (RESAMPLE_FS) or start dry, recreate foam/bed/reduction targets, and upload the obstacle raster.
+     */
   private applyPending(p: PendingGrid) {
     const gl = this.gl;
     const g = p.grid;
-
-    // 1. rasterise the DEM tiles into an R32F elevation texture
 
     const dem = new Target(gl, g.nx, g.ny, createTexture(gl, g.nx, g.ny, { internal: gl.R32F, format: gl.RED, type: gl.FLOAT }));
     dem.bind();
@@ -343,13 +358,14 @@ export class WaterLayer implements CustomLayerInterface {
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, tileTex);
     for (const k of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER]) gl.texParameteri(gl.TEXTURE_2D, k, gl.NEAREST);
-    // upload the exact Terrarium bytes: these unpack flags are global GL state, and flipping, premultiplying or
-    // colour-converting would corrupt the encoded elevations
+        // Upload tile bytes untouched: premultiplication or colour-space conversion would corrupt the
+        // Terrarium-encoded elevations. (The ImageBitmaps were also created with both disabled.)
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
     gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
     gl.pixelStorei(gl.UNPACK_COLORSPACE_CONVERSION_WEBGL, gl.NONE);
     const prog = this.progs.dem.use().i('u_tile', 0).f2('u_gridSize', g.nx, g.ny);
     gl.bindVertexArray(this.quadVao);
+        // each requested tile is drawn at its own extent; t.src may be an overzoomed ancestor (DEM_FS)
     for (const t of p.dem) {
       gl.bindTexture(gl.TEXTURE_2D, tileTex);
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, t.image);
@@ -360,7 +376,7 @@ export class WaterLayer implements CustomLayerInterface {
     gl.pixelStorei(gl.UNPACK_COLORSPACE_CONVERSION_WEBGL, gl.BROWSER_DEFAULT_WEBGL);
     gl.deleteTexture(tileTex);
 
-    // 2. new water state: resampled from the old grid (Keep water on move) or dry
+        // Only state.read needs initialising: the first flux pass writes all of state.write.
     const state = new PingPong(gl, g.nx, g.ny);
     if (this.state && this.grid && this.params.keepWater) {
       const o = this.grid;
@@ -373,7 +389,8 @@ export class WaterLayer implements CustomLayerInterface {
     }
 
     this.state?.dispose(); this.dem?.dispose(); this.bed?.dispose(); this.foam?.dispose();
-    // 3. foam (starts clean), bed (computed later in prerender via setObstacles -> bedDirty), reduction pyramid
+        // Foam only needs one channel and modest precision, and LINEAR filtering (core for half floats in
+        // WebGL2, unlike 32-bit floats) gives FOAM_FS its bilinear semi-Lagrangian lookups for free.
     this.foam = new PingPong(gl, g.nx, g.ny, undefined, () => createTexture(gl, g.nx, g.ny, { internal: gl.R16F, format: gl.RED, type: gl.HALF_FLOAT, filter: gl.LINEAR }));
     for (const t of [this.foam.a, this.foam.b]) { t.bind(); gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT); }
     this.reduce.forEach((r) => r.dispose());
@@ -385,6 +402,7 @@ export class WaterLayer implements CustomLayerInterface {
     this.sampler = p.sampler;
     this.setObstacles(p.obs);
     this.reduce = [];
+        // reduction pyramid: ceil(/4) per level until 1x1, e.g. 1500x900 -> 375x225 -> 94x57 -> ... -> 1x1
     for (let w = g.nx, h = g.ny; ;) {
       w = Math.ceil(w / 4); h = Math.ceil(h / 4);
       this.reduce.push(new Target(gl, w, h));
@@ -394,6 +412,7 @@ export class WaterLayer implements CustomLayerInterface {
     this.stats.grid = { nx: g.nx, ny: g.ny, dx: g.dx, demZoom: p.demZoom };
   }
 
+    /** Upload the obstacle raster (RGBA8) and the optional bridge/channel override (R32F); the bed is rebuilt next frame. */
   private setObstacles(r: ObstacleRaster | null) {
     const gl = this.gl, g = this.grid!;
     if (this.obsTex) gl.deleteTexture(this.obsTex);
@@ -404,6 +423,7 @@ export class WaterLayer implements CustomLayerInterface {
     this.bedDirty = true;
   }
 
+    /** BED_FS: combine DEM, obstacles and override into the bed texture the solver reads. */
   private computeBed() {
     this.progs.bed.use().tex('u_dem', 0, this.dem!.tex).tex('u_obs', 1, this.obsTex ?? this.dummyObs)
       .tex('u_ov', 2, this.ovTex ?? this.dummyOv)
@@ -421,35 +441,47 @@ export class WaterLayer implements CustomLayerInterface {
     }
   }
 
-  /** Use `p` with the state on unit 0, the bed on unit 1 and the grid size: the CELL_HELPERS inputs. */
+    /** Bind a CELL_HELPERS program: state on unit 0, bed on unit 1, grid size. */
   private bindCell(p: Program, stateTex: WebGLTexture) {
     const g = this.grid!;
     return p.use().tex('u_state', 0, stateTex).tex('u_bed', 1, this.bed!.tex).i2('u_size', g.nx, g.ny);
   }
 
-  /**
-   * Advance the simulation by this frame's share of simulated time (frameDt * Sim speed), split into equal substeps
-   * of at most the CFL limit. Returns the simulated seconds actually covered.
-   */
+    /**
+     * Advance the simulation by frameDt * simSpeed simulated seconds, split into n equal substeps.
+     *
+     * Substep size: the explicit scheme is stable only while dt <= CFL * dx / c, with c the fastest
+     * wave speed sqrt(g h) + |u| anywhere on the grid. c comes from the GPU reduction, which is read
+     * back asynchronously and so is a frame or more old. Two guards cover the lag:
+     *  - floor c at sqrt(g * max(1.5 * hmax, 0.3 m)): water can deepen before the next readback (and
+     *    a freshly poured or rained-on grid may still read as dry), so assume 50% deeper water, and
+     *    never less than 0.3 m deep (c ~ 1.7 m/s);
+     *  - let dt grow by at most 25% per frame (dtPrev * 1.25), so one low (stale or lucky) reading
+     *    can't make dt jump; it can still shrink immediately when c rises.
+     * Then n = ceil(budget / dtCfl) and dt = budget / n, so the frame's budget is met exactly with
+     * dt <= dtCfl. If that needs more than MAX_SUBSTEPS, n is capped and dt = dtCfl, i.e. stability
+     * wins and the sim runs slower than requested (stats.speed reports the achieved speed).
+     *
+     * Each substep is two passes, flux then depth, because the depth update needs the *new* fluxes of
+     * the neighbouring cells (and the flux update their depths): a fragment shader can't see what other
+     * fragments write in the same draw, so each half is its own pass with a ping-pong swap after it.
+     * Returns the simulated seconds advanced.
+     */
   private step(frameDt: number) {
     const g = this.grid!, st = this.state!, p = this.params;
     const budget = frameDt * p.simSpeed;
     // CFL from the (slightly lagged) GPU reduction, floored so freshly poured water can't outrun it.
-    // The readback describes the state at least a frame ago, so the depth is given 50% headroom (hmax * 1.5) and a
-    // 0.3 m floor (wave speed ~1.7 m/s), which keeps dt sane on the first frames of a pour onto dry ground.
     const c = Math.max(this.cmax, Math.sqrt(G * Math.max(this.hmax * 1.5, 0.3)));
     let dtCfl = (CFL * g.dx) / c;
-    // dt may shrink at once but grow by at most 25% per frame, so a stale or optimistic readback can't jump it
     if (this.dtPrev > 0) dtCfl = Math.min(dtCfl, this.dtPrev * 1.25);
     let n = Math.max(1, Math.ceil(budget / dtCfl));
     let dt = budget / n;
-    // too many substeps: run the cap at the CFL limit and fall behind the requested speed instead of going unstable
     if (n > MAX_SUBSTEPS) { n = MAX_SUBSTEPS; dt = dtCfl; }
     this.dtPrev = dt;
 
-    // inputs in SI units: mm/h and mm/s -> m/s; pour/box positions in grid cells
-
     const rain = p.mode === 'rain' ? p.rainMmPerHr / 1000 / 3600 : 0;
+        // Sources in grid cells and m/s. The pour radius is at least 1.5 cells so a small brush on a coarse
+        // grid still hits a cell centre.
     let pour: [number, number, number, number] = [0, 0, 0, 0];
     if (p.mode === 'pour' && this.pourAt) {
       const m = MercatorCoordinate.fromLngLat(this.pourAt);
@@ -464,8 +496,9 @@ export class WaterLayer implements CustomLayerInterface {
       box = [lo[0], lo[1], hi[0], hi[1]];
       boxRate = p.pourMmPerS / 1000;
     }
-    // each substep: momentum (FLUX_FS) then continuity (DEPTH_FS), each reading `read` and writing `write`, then
-    // swapping so the next pass reads what was just written
+        // Ping-pong: each pass reads st.read and renders into st.write, then swap() makes the result the
+        // next pass's input (WebGL forbids sampling a texture that is attached to the bound framebuffer).
+        // theta 0.8 = de Almeida's q-centred weighting; u_vmax 15 m/s caps face velocities.
     for (let i = 0; i < n; i++) {
       this.bindCell(this.progs.flux, st.read.tex).f('u_dt', dt).f('u_dx', g.dx).f('u_theta', 0.8).f('u_vmax', 15);
       this.fullscreen(st.write);
@@ -482,18 +515,23 @@ export class WaterLayer implements CustomLayerInterface {
     return n * dt;
   }
 
-  /** Drop an in-flight readback (it describes a state that no longer exists) and keep repainting until a new one lands. */
+    /** The water was replaced (new grid / reset): discard any readback in flight, it describes old water. */
   private invalidateStats() {
     if (this.fence) { this.gl.deleteSync(this.fence); this.fence = null; }
     this.statsDirty = true;
   }
 
-  /**
-   * Non-blocking GPU -> CPU stats. Alternates between two phases so the CPU never waits on the GPU:
-   * with no readback in flight, run the reduction pyramid, readPixels its 1 x 1 result into the PBO (asynchronous
-   * when a pack buffer is bound) and insert a fence; on later frames, poll the fence and only once it has signalled
-   * copy the 16 bytes out of the PBO. The CFL inputs therefore lag the state by a frame or more.
-   */
+    /**
+     * GPU -> CPU statistics without stalling. A plain readPixels into client memory forces the CPU to wait
+     * until the GPU has finished every queued pass (all substeps of this frame), which would serialise
+     * CPU and GPU each frame. Instead:
+     *  1. run the REDUCE_FS pyramid down to one texel,
+     *  2. readPixels into a PIXEL_PACK_BUFFER (offset 0): this only queues a GPU-side copy and returns,
+     *  3. insert a fence after it.
+     * Later frames poll the fence (non-blocking getSyncParameter); once it is SIGNALED the copy is done and
+     * getBufferSubData reads the 16 bytes without waiting. Only one readback is in flight at a time, so the
+     * stats (and the cmax used for CFL) lag by a frame or two; step()'s guards account for that.
+     */
   private reduceAndRead() {
     const gl = this.gl, g = this.grid!;
     if (this.fence) {
@@ -505,8 +543,7 @@ export class WaterLayer implements CustomLayerInterface {
       gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, this.readback);
       gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
       const [cmax, hmax, sum, wet] = this.readback;
-      // a NaN/Inf (numerical blow-up) would poison the CFL limit, so keep the previous values
-      if (Number.isFinite(cmax)) { this.cmax = cmax; this.hmax = hmax; }
+      if (Number.isFinite(cmax)) { this.cmax = cmax; this.hmax = hmax; }  // ignore NaN/Inf (a blow-up)
       Object.assign(this.stats, { maxDepth: hmax, volume: sum * g.dx * g.dx, wetCells: wet });
       this.onStats?.(this.stats);
       return;
@@ -523,16 +560,17 @@ export class WaterLayer implements CustomLayerInterface {
     this.fence = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
   }
 
+    /** Advect particles by this frame's simulated time; u_advect converts m/s into cells moved this frame. */
   private updateParticles(simSeconds: number) {
     const g = this.grid!, p = this.particles!;
     this.bindCell(this.progs.pupdate, this.state!.read.tex).tex('u_particles', 2, p.read.tex)
-      // particles only travel in water at least 5 mm deep, whatever the display cutoff
       .f('u_advect', simSeconds / g.dx).f('u_minDepth', Math.max(this.params.minDepthM, 0.005))
       .f('u_seed', (this.seed = (this.seed + 1) % 1000)).f('u_maxAge', PARTICLE_MAX_AGE);
     this.fullscreen(p.write);
     p.swap();
   }
 
+    /** Foam is updated once per frame with the frame's total simulated time (semi-Lagrangian, so any dt is stable). */
   private updateFoam(simSeconds: number) {
     const g = this.grid!, f = this.foam!;
     this.bindCell(this.progs.foam, this.state!.read.tex).tex('u_foam', 2, f.read.tex)
@@ -541,21 +579,20 @@ export class WaterLayer implements CustomLayerInterface {
     f.swap();
   }
 
-  /**
-   * Runs once per map frame before any layer draws. Pipeline order:
-   *   apply a pending grid -> apply pending obstacles -> clear on reset -> recompute the bed if dirty ->
-   *   simulation substeps -> stats reduction/readback -> particle advection -> foam update.
-   * Then decides whether another frame is needed: always while running, and when paused only until a change has been
-   * re-draped onto terrain or fresh stats have arrived.
-   */
+    /**
+     * MapLibre calls this before drawing the frame, with nothing bound: the place for offscreen GPU work.
+     * Runs the whole simulation frame (see the file header) and decides whether to keep repainting.
+     */
   prerender(ctx: WebGLRenderingContext | WebGL2RenderingContext) {
     const gl = this.gl;
     if (!this.progs || ctx !== gl) return;
+        // MapLibre leaves arbitrary state behind; the sim passes need plain overwrite rendering
     gl.disable(gl.BLEND); gl.disable(gl.DEPTH_TEST); gl.disable(gl.STENCIL_TEST); gl.disable(gl.SCISSOR_TEST); gl.disable(gl.CULL_FACE);
     gl.colorMask(true, true, true, true);
     const pr = this.params;
-    // change detection for the draped (terrain) path: anything that alters the drawn image while paused, including
-    // the camera angle for the realistic looks (their Fresnel and glint depend on it)
+        // drawKey: display-only settings, plus pitch/bearing for the realistic looks (the view vector drives
+        // Fresnel and glint). `changed` = anything that alters this frame's picture: the sim running, a new
+        // grid/obstacles/bed, a reset, or a drawKey change.
     const view = !isRealLook(pr.look) ? '' : `${this.map.getPitch().toFixed(1)}|${this.map.getBearing().toFixed(1)}`;
     const drawKey = `${pr.minDepthM}|${pr.opacity}|${pr.showObstacles}|${pr.particles}|${pr.look}|${view}`;
     const changed = !pr.paused || !!this.pending || !!this.pendingObs || this.clearRequested || this.bedDirty || drawKey !== this.drawKey;
@@ -576,7 +613,8 @@ export class WaterLayer implements CustomLayerInterface {
       }
       if (this.bedDirty) this.computeBed();
       const now = performance.now();
-      // real frame time, capped at 50 ms so a stalled tab doesn't ask for a huge jump in simulated time
+            // real seconds since the last frame, capped at 1/20 s so a stall (hidden tab, slow load) doesn't
+            // demand a huge simulated budget in one go
       const frameDt = this.lastFrame ? Math.min((now - this.lastFrame) / 1000, 1 / 20) : 1 / 60;
       this.lastFrame = now;
       let simSeconds = 0;
@@ -588,38 +626,47 @@ export class WaterLayer implements CustomLayerInterface {
       gl.bindVertexArray(null);
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
       // MapLibre picks draped tiles before prerender, so a change shows from the next frame on
-      // (it caches each terrain tile's render-to-texture result and redraws it only when this revision changes)
+            // Bumping the revision invalidates MapLibre's cached draped terrain tiles so renderToTerrainTile runs
+            // again.
       if (changed) this.terrainTileRevision++;
       const redrape = changed && !!this.map.getTerrain();
+            // Keep the render loop going while the sim runs, a grid is pending, a readback is outstanding (so
+            // stats/CFL catch up even when paused) or terrain needs one more pass to show the change. Otherwise
+            // MapLibre idles until something else (UI, camera) triggers a repaint.
       if (redrape || !pr.paused || this.pending || this.statsDirty) this.map.triggerRepaint();
     }
   }
 
-  /** Flat map (no terrain): draw straight to the screen with the map's mercator -> clip matrix. */
+    /** Normal 2D path: draw over the map with MapLibre's mercator -> clip matrix. */
   render(ctx: WebGLRenderingContext | WebGL2RenderingContext, opts: CustomRenderMethodInput) {
     this.draw(ctx, opts.defaultProjectionData.mainMatrix as ArrayLike<number>);
   }
 
   /** With 3D terrain on, MapLibre drapes the layer: draw it into each terrain tile instead of at sea level. */
   renderToTerrainTile(ctx: WebGL2RenderingContext, opts: CustomTerrainRenderInput) {
+      // Called once per visible terrain tile with that tile's render target bound; the draw lands in the
+      // tile texture, which MapLibre then drapes over the 3D terrain mesh. Only the matrix differs.
     const { z, x, y } = opts.tileID.canonical;
     const n = Math.pow(2, z), tx = x + (opts.tileID.wrap ?? 0) * n;
+        // tile (tx, y) covers mercator [tx/n, (tx+1)/n] x [y/n, (y+1)/n]; map that to clip [-1, 1]^2:
+        // clip x = 2n * mx - 2tx - 1, clip y = -(2n * my - 2y - 1) (mercator y points down). wrap = world copy.
     // mercator -> tile clip space, tile top at clip y = +1 (matches MapLibre's RTT ortho)
     const tileM = [2 * n, 0, 0, 0, 0, -2 * n, 0, 0, 0, 0, 1, 0, -2 * tx - 1, 2 * y + 1, 0, 1];
     this.draw(ctx, tileM);
   }
 
-  /** Draw water (+ particles) with `mercToClip`, either the screen's matrix or a terrain tile's. */
+    /** Draw the water (and particles) with the given mercator -> clip matrix, into whatever framebuffer is bound. */
   private draw(ctx: WebGLRenderingContext | WebGL2RenderingContext, mercToClip: ArrayLike<number>) {
     const gl = this.gl;
     if (!this.progs || !this.grid || !this.state || !this.bed || ctx !== gl) return;
     const g = this.grid;
-    // grid units (0..1 over the grid) -> mercator; composed in doubles so the matrix stays precise at high zoom
+        // gridM maps the unit quad onto the grid's mercator rectangle. The product is formed in doubles (mul4):
+        // at high zoom the matrix holds huge translations that cancel, which float32 can't do accurately.
     const gridM = [g.nx * g.cell, 0, 0, 0, 0, g.ny * g.cell, 0, 0, 0, 0, 1, 0, g.x0, g.y0, 0, 1];
     const m = mul4(mercToClip, gridM);
     gl.disable(gl.DEPTH_TEST); gl.disable(gl.STENCIL_TEST); gl.disable(gl.CULL_FACE);
     gl.enable(gl.BLEND);
-    // all colour output is premultiplied alpha
+        // premultiplied-alpha "over", MapLibre's convention
     gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
     gl.bindVertexArray(this.quadVao);
 
@@ -630,16 +677,20 @@ export class WaterLayer implements CustomLayerInterface {
       gl.drawArrays(gl.TRIANGLES, 0, 6);
     } else if (isRealLook(pr.look)) {
       const { sigma, body } = LOOKS[pr.look];
-      // u_view: unit vector from the ground towards the camera in (east, north, up), from bearing and pitch
       const b = (this.map.getBearing() * Math.PI) / 180, t = (this.map.getPitch() * Math.PI) / 180;
       const prog = this.bindCell(this.progs.waterReal, this.state.read.tex).m4('u_matrix', m).f2('u_gridSize', g.nx, g.ny)
         .f('u_minDepth', pr.minDepthM).f('u_showObs', pr.showObstacles ? 1 : 0).f('u_dx', g.dx).f('u_slopeGain', 6)
+                // unit vector ground -> camera in (east, north, up): tilted by pitch t, away from the bearing b
+                // (at bearing 0 the camera sits south of its target, looking north)
         .f3('u_view', -Math.sin(b) * Math.sin(t), -Math.cos(b) * Math.sin(t), Math.cos(t))
         .f3('u_sun', ...SUN).f3('u_sigma', ...sigma).f3('u_body', ...body).f3('u_sky', ...SKY)
         .tex('u_foam', 2, this.foam!.read.tex).f('u_time', (performance.now() - this.t0) / 1000)
+                // ripple pattern anchored to world cells (wrapped at 4096 for float precision); wavelength
+                // max(1 m, 2 cells)
         .f2('u_cellOrigin', mod(g.x0 / g.cell, 4096), mod(g.y0 / g.cell, 4096)).f('u_rippleCells', Math.max(1, 2 * g.dx) / g.dx);
       // pass 0 multiplies the map by the water's transmittance; pass 1 adds scattered and reflected light
-      // (ZERO, SRC_COLOR): dst.rgb = dst.rgb * src.rgb; (ZERO, ONE) keeps the framebuffer's alpha untouched
+            // Pass 0 blend: rgb = src * 0 + dst * src.rgb (a per-channel multiply: ZERO, SRC_COLOR), alpha =
+            // dst (ZERO, ONE) so the framebuffer's alpha isn't disturbed. Pass 1: ordinary premultiplied over.
       gl.blendFuncSeparate(gl.ZERO, gl.SRC_COLOR, gl.ZERO, gl.ONE);
       prog.f('u_pass', 0);
       gl.drawArrays(gl.TRIANGLES, 0, 6);
@@ -656,10 +707,12 @@ export class WaterLayer implements CustomLayerInterface {
     }
 
     if (this.params.particles && this.particles) {
+      // streaks are sized in pixels, so they need the current viewport (screen or terrain tile).
+      // u_density dims them when the 65k particles crowd into a small wet area (full brightness from 4 wet
+      // cells per particle, never below 0.12).
       const vp = gl.getParameter(gl.VIEWPORT) as Int32Array;
       this.bindCell(this.progs.pdraw, this.state.read.tex).tex('u_particles', 2, this.particles.read.tex).f2('u_gridSize', g.nx, g.ny).m4('u_matrix', m)
         .f2('u_viewport', vp[2], vp[3]).f('u_dpr', devicePixelRatio).f('u_maxAge', PARTICLE_MAX_AGE)
-        // dim streaks when there are fewer than ~4 wet cells per particle, so a small puddle isn't solid white
         .f('u_minDepth', this.params.minDepthM).f('u_density', Math.min(1, Math.max(0.12, (this.stats.wetCells ?? 0) / (4 * PARTICLE_TEX * PARTICLE_TEX))));
       gl.bindVertexArray(this.emptyVao);
       gl.drawArrays(gl.TRIANGLES, 0, PARTICLE_TEX * PARTICLE_TEX * 6);

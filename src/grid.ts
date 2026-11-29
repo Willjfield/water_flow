@@ -1,14 +1,13 @@
 import { MercatorCoordinate, type Map as MlMap } from 'maplibre-gl';
 
-/** Equatorial circumference in metres: the length of one mercator unit at the equator. */
 const EARTH_CIRCUMFERENCE = 40075016.686;
+// metres at the equator. Web Mercator coordinates here are MapLibre's: x, y in [0, 1] over the world,
+// x eastward from 180 W, y southward from ~85 N. A mercator length L at latitude phi is
+// L * EARTH_CIRCUMFERENCE * cos(phi) metres (mercator stretches by 1 / cos(phi)).
 
 /**
  * Simulation grid in Web Mercator. Cells are square in mercator (and therefore in
  * metres, locally). Row 0 is the northern edge (smallest mercator y).
- *
- * Coordinates are MapLibre's normalised mercator: x and y run 0..1 over the world, x eastward from 180 deg W,
- * y southward from ~85 deg N. A mercator unit spans EARTH_CIRCUMFERENCE * cos(latitude) metres on the ground.
  */
 export interface Grid {
   /** mercator origin (NW corner) */
@@ -25,7 +24,7 @@ export interface Grid {
 export const gridX1 = (g: Grid) => g.x0 + g.nx * g.cell;
 export const gridY1 = (g: Grid) => g.y0 + g.ny * g.cell;
 
-/** Mercator bounding box of the four canvas corners (covers rotated and pitched views). */
+/** Mercator bounding box of the four canvas corners (handles rotation and pitch). */
 export function viewportBounds(map: MlMap) {
   const c = map.getCanvas();
   const w = c.clientWidth, h = c.clientHeight;
@@ -43,24 +42,26 @@ export function viewportBounds(map: MlMap) {
  * `cellPx` is the target cell size in CSS pixels; the actual cell size is snapped to
  * a power of two in mercator so successive grids align exactly.
  */
+ // Why powers of two: MapLibre's world is 512 * 2^zoom CSS px wide, so one CSS pixel is
+ // 1 / (512 * 2^zoom) mercator units. Rounding cellPx times that to the nearest power of two, and
+ // snapping the origin to a multiple of the cell, makes every possible grid a subdivision of every
+ // coarser one, so RESAMPLE_FS can carry water across pans and zooms by exact cell nesting.
+ // The grid is one flat array with a single dx (taken at its centre latitude): over the few km of a
+ // zoomed-in view, the cos(lat) variation is negligible. maxCells bounds GPU cost by coarsening.
 export function computeGrid(map: MlMap, cellPx: number, gutter = 0.25, maxCells = 2_000_000): Grid {
   const vb = viewportBounds(map);
   const gx = ((vb.x1 - vb.x0) * gutter) / 2;
   const gy = ((vb.y1 - vb.y0) * gutter) / 2;
   const bx0 = vb.x0 - gx, bx1 = vb.x1 + gx, by0 = Math.max(0, vb.y0 - gy), by1 = Math.min(1, vb.y1 + gy);
-  // MapLibre's world is 512 * 2^zoom CSS pixels wide, so cellPx pixels is cellPx / worldPx mercator units,
-  // rounded to the nearest power of two and doubled until the grid fits in maxCells
   const worldPx = 512 * Math.pow(2, map.getZoom());
   let cell = Math.pow(2, Math.round(Math.log2(cellPx / worldPx)));
   while (Math.ceil((bx1 - bx0) / cell) * Math.ceil((by1 - by0) / cell) > maxCells) cell *= 2;
-  // snap the origin to a multiple of the cell size, so any two grids' cells nest exactly (needed by RESAMPLE_FS)
   const x0 = Math.floor(bx0 / cell) * cell;
   const y0 = Math.floor(by0 / cell) * cell;
   const nx = Math.ceil((bx1 - x0) / cell);
   const ny = Math.ceil((by1 - y0) / cell);
-  const latC = new MercatorCoordinate(x0 + (nx * cell) / 2, y0 + (ny * cell) / 2).toLngLat().lat;
-  // mercator scale factor at the centre latitude; north-south variation across the grid is ignored
-  const dx = cell * EARTH_CIRCUMFERENCE * Math.cos((latC * Math.PI) / 180);
+  const latC = new MercatorCoordinate(x0 + (nx * cell) / 2, y0 + (ny * cell) / 2).toLngLat().lat;  // centre latitude
+  const dx = cell * EARTH_CIRCUMFERENCE * Math.cos((latC * Math.PI) / 180);  // metres per cell
   return { x0, y0, cell, nx, ny, dx };
 }
 
@@ -75,16 +76,18 @@ export function gridStillValid(map: MlMap, g: Grid, cellPx: number): boolean {
 export interface TileRef { z: number; x: number; y: number }
 
 /** Tiles at zoom z intersecting the grid. x is unwrapped (may be <0 or >=2^z). */
+// A tile at zoom z spans 1/2^z mercator units, so tile index = floor(coord * 2^z). The -1e-12 keeps a grid
+// edge lying exactly on a tile boundary from pulling in the next tile; y is clamped to the world.
 export function tilesCovering(g: Grid, z: number): TileRef[] {
   const n = Math.pow(2, z);
   const out: TileRef[] = [];
-  // the 1e-12 keeps a tile that only touches the grid's east/south edge out of the list; y is clamped, not wrapped
   const tx0 = Math.floor(g.x0 * n), tx1 = Math.floor((gridX1(g) - 1e-12) * n);
   const ty0 = Math.max(0, Math.floor(g.y0 * n)), ty1 = Math.min(n - 1, Math.floor((gridY1(g) - 1e-12) * n));
   for (let y = ty0; y <= ty1; y++) for (let x = tx0; x <= tx1; x++) out.push({ z, x, y });
   return out;
 }
 
+/** Wrap an unwrapped tile x into [0, 2^z) for fetching (grids may cross the antimeridian). */
 export const wrapX = (x: number, z: number) => {
   const n = Math.pow(2, z);
   return ((x % n) + n) % n;

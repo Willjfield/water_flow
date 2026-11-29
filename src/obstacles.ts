@@ -6,8 +6,19 @@ import { type Kind, PAINT_ORDER, ruleFor } from './obstacleRules';
 import type { DemSampler } from './elevation';
 import { type BedOverride, buildBedOverride } from './channels';
 
+/**
+ * Obstacles: OSM features that change how water moves but that the DEM doesn't capture (or captures
+ * badly): buildings and walls (no-flow), kerbs, embankments and roads (small raised strips),
+ * waterways (channels cut into the bed) and differing surface roughness.
+ *
+ * Pipeline: vector tiles (local PMTiles archive or OpenFreeMap) -> features normalised to
+ * {kind, cls, width} -> obstacleRules.ts turns each into {blocked, dz, n, width} -> drawn with Canvas
+ * 2D into an RGBA8 image with one pixel per grid cell -> uploaded and combined into the bed by BED_FS.
+ * Waterway/water/bridge geometry additionally feeds channels.ts for the bed override.
+ */
 /** A feature normalised to the obstacle schema, in tile-local coordinates. */
 export interface ObstacleFeature {
+  // type: 1 point, 2 line, 3 polygon (MVT geometry types); rings in 0..extent tile coordinates
   kind: Kind;
   cls: string;
   width?: number;
@@ -25,17 +36,14 @@ export interface ObstacleSource {
   getTile(t: TileRef, signal?: AbortSignal): Promise<ObstacleFeature[]>;
 }
 
-/**
- * Decode a Mapbox Vector Tile and keep the features `pick` maps to an obstacle kind/class. Geometry stays in
- * tile-local integer coordinates (0..extent, usually 4096), converted to cells when rasterised.
- */
+/** Decode one MVT tile; `pick` maps (layer, properties) to the obstacle schema or null to skip. */
 function decode(buf: ArrayBuffer, pick: (layer: string, props: Record<string, unknown>) => { kind: Kind; cls: string; width?: number } | null) {
   const vt = new VectorTile(new PbfReader(new Uint8Array(buf)));
   const out: ObstacleFeature[] = [];
   for (const [name, layer] of Object.entries(vt.layers)) {
     for (let i = 0; i < layer.length; i++) {
       const f = layer.feature(i);
-      if (f.type === 0) continue;  // unknown geometry; 1 = point, 2 = line, 3 = polygon
+      if (f.type === 0) continue;
       const k = pick(name, f.properties);
       if (!k) continue;
       out.push({ ...k, type: f.type, rings: f.loadGeometry(), extent: layer.extent });
@@ -68,6 +76,9 @@ export async function pmtilesSource(url: string): Promise<ObstacleSource> {
  * Global fallback: OpenFreeMap's OpenMapTiles-schema planet tiles. Has buildings, roads
  * and waterways but no barriers/embankments, so a tippecanoe archive is preferred where present.
  */
+ // The OpenMapTiles schema is mapped onto ours: tunnels are ignored (water passes over them), bridges become
+ // `bridge` features (deck removed by channels.ts rather than painted as a road), culverted waterways
+ // become `culvert`.
 export async function openFreeMapSource(): Promise<ObstacleSource> {
   const tj = await (await fetch('https://tiles.openfreemap.org/planet')).json();
   const tmpl: string = tj.tiles[0];
@@ -80,7 +91,6 @@ export async function openFreeMapSource(): Promise<ObstacleSource> {
       const url = tmpl.replace('{z}', String(t.z)).replace('{x}', String(wrapX(t.x, t.z))).replace('{y}', String(t.y));
       const r = await fetch(url, { signal });
       if (!r.ok) return [];
-      // translate OpenMapTiles layers/classes to the obstacle schema; tunnels never obstruct surface flow
       return decode(await r.arrayBuffer(), (layer, p) => {
         const brunnel = p.brunnel as string | undefined;
         if (layer === 'building') return p.hide_3d ? null : { kind: 'building', cls: 'building' };
@@ -107,15 +117,13 @@ export function sourceCovers(src: ObstacleSource, g: Grid): boolean {
   if (!src.bounds) return true;
   const [w, s, e, n] = src.bounds;
   const lon = (x: number) => x * 360 - 180;
-  // inverse Web Mercator
   const lat = (y: number) => (Math.atan(Math.sinh(Math.PI * (1 - 2 * y))) * 180) / Math.PI;
   return lon(g.x0) >= w && lon(gridX1(g)) <= e && lat(g.y0) <= n && lat(gridY1(g)) >= s;
 }
 
 /** Minimum map zoom at which obstacles are rasterised (cells must be ~building scale). */
 export const OBSTACLE_MIN_CELL_M = 12;
-/** Skip rasterising when the grid would need more vector tiles than this. */
-const MAX_TILES = 160;
+const MAX_TILES = 160;  // more tiles than this means the view is too large to rasterise usefully
 
 export interface ObstacleRaster {
   data: Uint8Array;
@@ -128,14 +136,16 @@ export interface ObstacleRaster {
 /**
  * Rasterise obstacle tiles into an RGBA8 image aligned with the grid:
  * R = 255 blocked, G = 128 + dz/0.05, B = Manning n * 1000 (0 = background).
- * Tiles come from the source's max zoom. Features are painted kind by kind in PAINT_ORDER with each rule's colour,
- * so later kinds overwrite earlier ones; canvas antialiasing blends values at feature edges (BED_FS thresholds R at
- * 128). The bridge/channel override is built from the same features once the DEM sampler is ready.
  */
+ // Encoding (decoded in BED_FS): R >= 128 = blocked; G stores dz in 5 cm steps around 128, so about
+ // -6.4 .. +6.35 m; B = n * 1000 rounds to 0.001 and caps at 0.255. The canvas starts as rgb(0,128,0),
+ // i.e. "no change". Canvas 2D anti-aliases edges, so boundary cells get blended values: BED_FS
+ // treats R as blocked only above half coverage, and partial dz / n simply blend with the background.
 export async function rasterizeObstacles(
   g: Grid, src: ObstacleSource, dem: Promise<{ sampler: DemSampler; zoom: number } | null>, signal?: AbortSignal,
 ): Promise<ObstacleRaster | null> {
   if (g.dx > OBSTACLE_MIN_CELL_M) return null;
+    // fetch at the archive's max zoom (most detail); failed tiles contribute no features
   const z = src.maxzoom;
   const tiles = tilesCovering(g, z);
   if (tiles.length > MAX_TILES) return null;
@@ -143,7 +153,6 @@ export async function rasterizeObstacles(
 
   const canvas = new OffscreenCanvas(g.nx, g.ny);
   const ctx = canvas.getContext('2d', { willReadFrequently: true })!;
-  // background: not blocked, dz = 0, background roughness
   ctx.fillStyle = 'rgb(0,128,0)';
   ctx.fillRect(0, 0, g.nx, g.ny);
   ctx.lineCap = 'round';
@@ -151,6 +160,7 @@ export async function rasterizeObstacles(
   let count = 0;
 
   for (const kind of PAINT_ORDER) {
+      // one pass per kind, so later kinds overwrite earlier ones (e.g. buildings win over roads)
     for (const { t, f: feats } of results) {
       const { ox, oy, size } = tileInCells(g, t);
       for (const f of feats) {
@@ -174,7 +184,7 @@ export async function rasterizeObstacles(
           ctx.fillStyle = color;
           ctx.fill('evenodd');
         } else if (f.type === 2) {
-          const w = (f.width ?? rule.width) / g.dx;  // metres -> cells
+          const w = (f.width ?? rule.width) / g.dx;
           ctx.strokeStyle = color;
           // blocking lines must stay 8-connected so 4-neighbour flow can't leak through
           ctx.lineWidth = Math.max(w, rule.blocked ? 1.5 : 1);
@@ -185,6 +195,7 @@ export async function rasterizeObstacles(
     }
   }
   const img = ctx.getImageData(0, 0, g.nx, g.ny);
+    // the override needs the DEM (fetched in parallel by WaterLayer.rebuild); without it, only the raster
   const d = await dem;
   const bedOverride = d ? buildBedOverride(g, results, d.sampler, d.zoom) : null;
   return { data: new Uint8Array(img.data.buffer), bedOverride, features: count, tiles: tiles.length };

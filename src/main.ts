@@ -10,10 +10,11 @@ import { MAPTERHORN_TILESIZE, MAPTERHORN_URL } from './elevation';
 
 setWorkerUrl(workerUrl);
 
+// Entry point: builds the map, adds the WaterLayer, binds the control panel to `params` and handles the
+// pour / box interactions. `params` is shared by reference with the layer, which reads it every frame.
 const BASEMAP = 'style_aerial.json'
 //const BASEMAP = 'https://tiles.openfreemap.org/styles/positron';
 
-/** Shared, mutable simulation settings: the UI writes them and WaterLayer reads them every frame. */
 const params: SimParams = {
   mode: 'rain',
   rainMmPerHr: 100,
@@ -47,8 +48,10 @@ const localSources: Promise<ObstacleSource[]> = fetch(`${import.meta.env.BASE_UR
   .catch(() => []);
 let ofm: Promise<ObstacleSource> | null = null;
 
-/** Pick the obstacle source for a grid: a local archive that fully covers it, else OpenFreeMap (per the mode). */
 async function resolveObstacleSource(g: Grid): Promise<ObstacleSource | null> {
+  // Order: "off" -> none; "auto"/"local" -> the first local PMTiles archive (public/obstacles/index.json)
+  // whose bounds cover the whole grid; "local" stops there (none if no archive covers); "auto" and
+  // "openfreemap" fall through to the global OpenFreeMap tiles, whose TileJSON is fetched once and reused.
   if (obstacleMode === 'off') return null;
   if (obstacleMode !== 'openfreemap') {
     const local = (await localSources).find((s) => sourceCovers(s, g));
@@ -73,8 +76,6 @@ map.addControl(new ScaleControl({ unit: 'metric' }), 'bottom-right');
 const layer = new WaterLayer(params, resolveObstacleSource);
 layer.onError = (msg) => showError(msg);
 
-// Once the style is loaded: add the DEM source (hillshade if the style has none), the water layer, and the
-// GeoJSON overlay that outlines the pour brush / box.
 map.on('load', () => {
   map.setProjection({ type: 'mercator' });
   if (!map.getSource('mapterhorn')) map.addSource('mapterhorn', {
@@ -104,8 +105,10 @@ map.on('load', () => {
 });
 
 // ------------------------------------------------------------ pouring
-// In Pour mode, holding the mouse sets layer.pourAt; in Box mode a drag draws boxDraft, which becomes layer.pourBox
-// on release. Map panning is disabled in both, so drags go to the tools.
+// Pour mode: while the left button is held, layer.pourAt follows the pointer and DEPTH_FS adds water in a
+// disc there. Box mode: drag a rectangle; on release it becomes layer.pourBox, which keeps pouring until
+// cleared. Both disable map dragging so the drag paints instead of panning. The dashed outline is a
+// GeoJSON overlay ('pour-brush') kept in sync by updateBrush().
 const canvas = map.getCanvasContainer();
 let pouring = false;
 let hoverAt: LngLat | null = null;
@@ -113,6 +116,7 @@ let boxStart: LngLat | null = null;
 let boxDraft: [LngLat, LngLat] | null = null;
 
 const EMPTY: GeoJSON.FeatureCollection = { type: 'FeatureCollection', features: [] };
+// approximate circle in lng/lat (111.32 km per degree of latitude; longitude shrinks by cos(lat))
 function circlePolygon(c: LngLat, radiusM: number): GeoJSON.Feature {
   const dLat = radiusM / 111_320, dLng = dLat / Math.cos((c.lat * Math.PI) / 180);
   const ring = Array.from({ length: 65 }, (_, i) => {
@@ -178,9 +182,12 @@ map.on('touchmove', (e) => { if (pouring || boxStart) pointerMove(e.lngLat); });
 map.on('touchend', () => { pointerUp(); hoverAt = null; updateBrush(); });
 
 // ------------------------------------------------------------ UI
+// Controls are plain DOM elements from index.html; each binding writes straight into `params` and asks for a
+// repaint (the layer stops repainting while paused, so changes must wake it).
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 
-/** Bind a range input to a numeric param; `log` maps the slider position 0..1 logarithmically between min and max. */
+// Slider bound to a numeric param. With `log`, the input runs 0..1 and maps exponentially onto the
+// HTML min..max, so wide ranges (e.g. 1-500 mm/h of rain) get even resolution per decade.
 function bindRange(id: string, key: keyof SimParams, fmt: (v: number) => string, opts: { log?: boolean; onChange?: () => void } = {}) {
   const input = $<HTMLInputElement>(id);
   const out = $<HTMLOutputElement>(`${id}-val`);
@@ -200,7 +207,7 @@ function bindRange(id: string, key: keyof SimParams, fmt: (v: number) => string,
   out.textContent = fmt(params[key] as number);
 }
 
-/** Bind a checkbox to a boolean param. */
+// Checkbox bound to a boolean param.
 function bindCheck(id: string, key: keyof SimParams, onChange?: () => void) {
   const input = $<HTMLInputElement>(id);
   input.checked = params[key] as boolean;
@@ -232,6 +239,7 @@ bindRange('pour', 'pourMmPerS', (v) => `${n0(v)} mm/s`, { log: true });
 bindRange('brush', 'brushRadiusM', (v) => `${n0(v)} m`, { log: true, onChange: updateBrush });
 bindRange('speed', 'simSpeed', (v) => `${v < 10 ? v.toFixed(1) : n0(v)}×`, { log: true });
 bindRange('infil', 'infilMmPerHr', (v) => `${n0(v)} mm/h`);
+// Manning n and Open bridges are baked into the bed texture, so they mark it for rebuilding
 bindRange('manning', 'manningN', (v) => v.toFixed(3), { onChange: () => layer.markBedDirty() });
 bindRange('mindepth', 'minDepthM', (v) => `${(v * 100).toFixed(1)} cm`, { log: true });
 bindCheck('particles', 'particles');
@@ -247,7 +255,6 @@ $<HTMLSelectElement>('obstacles').addEventListener('change', (e) => {
   obstacleMode = (e.target as HTMLSelectElement).value as ObstacleMode;
   layer.reloadObstacles();
 });
-// any <option value> is stored as-is; WaterLayer.draw picks the program from it
 $<HTMLSelectElement>('look').value = params.look;
 $<HTMLSelectElement>('look').addEventListener('change', (e) => {
   params.look = (e.target as HTMLSelectElement).value as SimParams['look'];
@@ -266,15 +273,14 @@ pauseBtn.addEventListener('click', () => {
 });
 $<HTMLButtonElement>('reset').addEventListener('click', () => layer.reset());
 $<HTMLButtonElement>('clearbox').addEventListener('click', () => { layer.pourBox = null; updateBrush(); });
-// keyboard shortcuts, ignored while typing in a form control
 window.addEventListener('keydown', (e) => {
   if ((e.target as HTMLElement).tagName === 'INPUT' || (e.target as HTMLElement).tagName === 'SELECT') return;
   if (e.key === 'p') setMode(({ rain: 'pour', pour: 'box', box: 'rain' } as const)[params.mode]);
   if (e.key === ' ') { e.preventDefault(); pauseBtn.click(); }
   if (e.key === 'r') layer.reset();
 });
-// Help tooltips: each label with data-tip gets a focusable "?" icon; the text is also attached as a hidden
-// description for screen readers.
+// Help tooltips: every <label data-tip> gets a focusable "?" icon; the text is also attached as a hidden
+// aria-describedby element for screen readers.
 const tooltip = $('tooltip');
 const hideTooltip = () => (tooltip.hidden = true);
 window.addEventListener('keydown', (e) => e.key === 'Escape' && hideTooltip());
@@ -316,7 +322,6 @@ document.querySelectorAll<HTMLLabelElement>('label[data-tip]').forEach((el, i) =
 });
 $('panel-toggle').addEventListener('click', () => $('panel').classList.toggle('collapsed'));
 
-// stats panel, refreshed on every readback and at 4 Hz
 const statsEl = $('stats');
 const fmtVol = (v: number) => (v > 1e6 ? `${(v / 1e6).toFixed(2)} Mm³` : v > 1e3 ? `${(v / 1e3).toFixed(1)} k m³` : `${v.toFixed(1)} m³`);
 const fmtTime = (s: number) => (s < 120 ? `${s.toFixed(0)} s` : s < 7200 ? `${(s / 60).toFixed(1)} min` : `${(s / 3600).toFixed(2)} h`);
@@ -341,4 +346,5 @@ function showError(msg: string) {
 }
 
 setMode(params.mode);
+// debugging / test hook
 (window as unknown as { waterSim: unknown }).waterSim = { map, layer, params };

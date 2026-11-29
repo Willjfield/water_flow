@@ -16,6 +16,10 @@ import { ruleFor } from './obstacleRules';
  *
  * The result is absolute elevation per cell; NO_OVERRIDE where the DEM is kept.
  */
+ // Why: the DEM is a surface model that records what is *on top* of the river at a bridge (the deck, or
+ // a road embankment over a culvert). The simulation would treat that as a dam. Both steps only ever
+ // lower cells (cells take the minimum of all stamps), and BED_FS clamps the result to at most
+ // MAX_CUT_M below the DEM and applies it only while "Open bridges" is on.
 export const NO_OVERRIDE = 1e9;
 /** Never lower a cell more than this below the DEM (guards against wrong directions and DEM voids). */
 export const MAX_CUT_M = 30;
@@ -37,11 +41,11 @@ type Pt = [number, number];
 export function buildBedOverride(g: Grid, tiles: { t: TileRef; f: ObstacleFeature[] }[], dem: DemSampler, demZoom: number): BedOverride {
   const { nx, ny } = g;
   const bed = new Float32Array(nx * ny).fill(NO_OVERRIDE);
-  // elevation at a point given in (fractional) cell coordinates
+    // DEM at a position given in cells (NaN outside the loaded tiles)
   const demAt = (cx: number, cy: number) => dem(g.x0 + cx * g.cell, g.y0 + cy * g.cell);
   const lineWidthM = (f: ObstacleFeature) => f.width ?? ruleFor(f.kind === 'bridge' ? 'road' : f.kind, f.cls)?.width ?? 2;
 
-  // every ring/line of the water-related features, converted to cell coordinates
+    // every ring/line of the relevant features, converted to grid-cell coordinates
   const parts: { f: ObstacleFeature; pts: Pt[] }[] = [];
   for (const { t, f: feats } of tiles) {
     const { ox, oy, size } = tileInCells(g, t);
@@ -53,12 +57,14 @@ export function buildBedOverride(g: Grid, tiles: { t: TileRef; f: ObstacleFeatur
   }
 
   // ---- 1. waterway burn
-  // Densify each line to half-cell steps, sample the DEM along it, then walk downstream keeping a running minimum
-  // (never more than MAX_CUT_M below the local DEM) and stamp it as a disc of the waterway's half-width.
+    // For each waterway line: resample it every half cell, read the DEM along it, make sure it runs downhill
+    // (OSM direction is downstream by convention, but some pieces are mistagged), then walk downstream
+    // keeping a running minimum z. Any hump above the lowest level seen upstream (bridge deck, embankment,
+    // DEM noise) is cut down to it, by discs of the channel's half-width stamped along the line.
   let burned = 0;
   for (const { f, pts } of parts) {
     if (f.kind !== 'waterway' || f.type !== 2 || pts.length < 2) continue;
-    const r = Math.max(lineWidthM(f) / 2 / g.dx, 0.75);
+    const r = Math.max(lineWidthM(f) / 2 / g.dx, 0.75);  // disc radius in cells
     const step = 0.5;
     const xs: number[] = [], ys: number[] = [];
     for (let k = 0; k + 1 < pts.length; k++) {
@@ -68,18 +74,16 @@ export function buildBedOverride(g: Grid, tiles: { t: TileRef; f: ObstacleFeatur
     }
     xs.push(pts[pts.length - 1][0]); ys.push(pts[pts.length - 1][1]);
     const e = xs.map((x, i) => demAt(x, ys[i]));
-    // direction check: compare the lowest ground in the first and last quarter of the line
-    const quart = Math.max(1, Math.floor(e.length / 4));
+    const quart = Math.max(1, Math.floor(e.length / 4));  // compare the lowest point of each end quarter
     const minOf = (a: number[]) => a.reduce((m, v) => (v < m ? v : m), Infinity);
     const head = minOf(e.slice(0, quart)), tail = minOf(e.slice(-quart));
     // only judge direction when both ends have DEM coverage
     if (Number.isFinite(head) && Number.isFinite(tail) && tail > head + REVERSE_THRESHOLD_M) { xs.reverse(); ys.reverse(); e.reverse(); }
-    // a disc every r/2 cells overlaps its neighbours enough to leave no gaps
-    const stampEvery = Math.max(1, Math.floor(r / 2 / step));
+    const stampEvery = Math.max(1, Math.floor(r / 2 / step));  // stamp every ~r/2 cells so discs overlap
     let z = Infinity, cut = false;
     for (let i = 0; i < e.length; i++) {
       if (!Number.isFinite(e[i])) continue;
-      z = Math.max(Math.min(z, e[i]), e[i] - MAX_CUT_M);
+      z = Math.max(Math.min(z, e[i]), e[i] - MAX_CUT_M);  // running min, never > MAX_CUT_M below here
       if (z < e[i] - 0.25) cut = true;
       if (i % stampEvery === 0 || i === e.length - 1) stampDisc(bed, nx, ny, xs[i], ys[i], r, z);
     }
@@ -87,8 +91,10 @@ export function buildBedOverride(g: Grid, tiles: { t: TileRef; f: ObstacleFeatur
   }
 
   // ---- 2. bridge fill
-  // Paint water (red) and bridges widened by a margin (green) additively ('lighter'): yellow pixels are bridge over
-  // water. Each 4-connected yellow patch is lowered to the lowest bed of the plain water cells bordering it.
+    // Rasterise water (R: water polygons + waterway lines) and bridges (G: deck footprints widened by a
+    // margin) with additive blending, so cells with both R and G are "bridge over water". Each 4-connected
+    // patch of such cells is flood-filled and lowered to the lowest water level found just outside it
+    // (water cells not under the bridge, using the burned level from step 1 where lower).
   const canvas = new OffscreenCanvas(nx, ny);
   const ctx = canvas.getContext('2d', { willReadFrequently: true })!;
   ctx.fillStyle = '#000';
@@ -96,9 +102,7 @@ export function buildBedOverride(g: Grid, tiles: { t: TileRef; f: ObstacleFeatur
   ctx.globalCompositeOperation = 'lighter';
   ctx.lineCap = 'round';
   ctx.lineJoin = 'round';
-  // DEM pixel size in metres (metres per mercator unit / DEM pixels per mercator unit): the DEM smears a deck over
-  // about one pixel, so the margin grows by that much
-  const demPxM = (g.dx / g.cell) / (512 * Math.pow(2, demZoom));
+  const demPxM = (g.dx / g.cell) / (512 * Math.pow(2, demZoom));  // DEM pixel size in metres
   const marginCells = (BRIDGE_MARGIN_M + demPxM) / g.dx;
   let anyBridge = false;
   for (const kind of ['water', 'waterway', 'bridge'] as const) {
@@ -125,8 +129,8 @@ export function buildBedOverride(g: Grid, tiles: { t: TileRef; f: ObstacleFeatur
   let bridges = 0;
   if (anyBridge) {
     const px = ctx.getImageData(0, 0, nx, ny).data;
-    const water = (i: number) => px[i * 4] > 127;
-    const mask = (i: number) => px[i * 4] > 127 && px[i * 4 + 1] > 127;
+    const water = (i: number) => px[i * 4] > 127;  // R: water
+    const mask = (i: number) => px[i * 4] > 127 && px[i * 4 + 1] > 127;  // R and G: bridge over water
     const seen = new Uint8Array(nx * ny);
     const comp: number[] = [];
     for (let s0 = 0; s0 < nx * ny; s0++) {
@@ -135,7 +139,6 @@ export function buildBedOverride(g: Grid, tiles: { t: TileRef; f: ObstacleFeatur
       comp.push(s0);
       seen[s0] = 1;
       let level = Infinity;
-      // breadth-first flood fill of the patch, collecting the lowest bordering water level (burned bed if lower)
       for (let k = 0; k < comp.length; k++) {
         const c = comp[k], cx = c % nx, cy = (c - cx) / nx;
         for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
@@ -150,7 +153,7 @@ export function buildBedOverride(g: Grid, tiles: { t: TileRef; f: ObstacleFeatur
           }
         }
       }
-      if (!Number.isFinite(level)) continue;
+      if (!Number.isFinite(level)) continue;  // no open water around it (or no DEM): leave it
       bridges++;
       for (const c of comp) {
         const cx = c % nx, cy = (c - cx) / nx;
@@ -162,7 +165,7 @@ export function buildBedOverride(g: Grid, tiles: { t: TileRef; f: ObstacleFeatur
   return { bed, burned, bridges };
 }
 
-/** Lower every cell whose centre lies within r of (cx, cy) to at most z. */
+/** Lower every cell whose centre lies within r cells of (cx, cy) to at most z. */
 function stampDisc(bed: Float32Array, nx: number, ny: number, cx: number, cy: number, r: number, z: number) {
   const x0 = Math.max(0, Math.floor(cx - r)), x1 = Math.min(nx - 1, Math.ceil(cx + r));
   const y0 = Math.max(0, Math.floor(cy - r)), y1 = Math.min(ny - 1, Math.ceil(cy + r));

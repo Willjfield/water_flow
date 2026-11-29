@@ -511,6 +511,22 @@ void main() {
 }
 `;
 
+/** Hash and value noise for world-anchored textures (ripples, paper grain, foam blotches). */
+const NOISE_HELPERS = /* glsl */ `
+// hash on world-anchored cell coordinates; the mod matches u_cellOrigin's wrap so values stay small and exact
+float hash2(vec2 p) {
+  p = mod(p, 4096.0);
+  vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+  p3 += dot(p3, p3.yzx + 33.33);
+  return fract((p3.x + p3.y) * p3.z);
+}
+// value noise: smoothstep-interpolated lattice hashes, 0..1
+float vnoise(vec2 x) {
+  vec2 i = floor(x), f = fract(x), u = f * f * (3.0 - 2.0 * f);
+  return mix(mix(hash2(i), hash2(i + vec2(1, 0)), u.x), mix(hash2(i + vec2(0, 1)), hash2(i + vec2(1, 1)), u.x), u.y);
+}
+`;
+
 /**
  * Physically-flavoured water, drawn in two passes over the map.
  * Pass 0 (blend dst *= src): light from the ground through the water, T = exp(-sigma * h), less what the surface reflects.
@@ -554,18 +570,10 @@ uniform float u_time;        // real seconds, so ripples move at the real flow s
 uniform vec2 u_cellOrigin;   // grid origin in world cells (mod 4096), keeps the ripple pattern fixed to the ground
 uniform float u_rippleCells; // ripple wavelength in cells
 out vec4 o;
-float hash2(vec2 p) {  // mod 4096 keeps the float hash precise far from the origin
-  p = mod(p, 4096.0);
-  vec3 p3 = fract(vec3(p.xyx) * 0.1031);
-  p3 += dot(p3, p3.yzx + 33.33);
-  return fract((p3.x + p3.y) * p3.z);
-}
-float vnoise(vec2 x) {  // smooth value noise
-  vec2 i = floor(x), f = fract(x), u = f * f * (3.0 - 2.0 * f);
-  return mix(mix(hash2(i), hash2(i + vec2(1, 0)), u.x), mix(hash2(i + vec2(0, 1)), hash2(i + vec2(1, 1)), u.x), u.y);
-}
-float ripples(vec2 x) { return 0.65 * vnoise(x) + 0.35 * vnoise(x * 2.3 + 17.0); }
-vec2 rippleGrad(vec2 x) {  // finite-difference gradient of the ripple height field
+${NOISE_HELPERS}
+float ripples(vec2 x) { return 0.65 * vnoise(x) + 0.35 * vnoise(x * 2.3 + 17.0); }  // two octaves
+// finite-difference gradient of the ripple height field, used to tilt the surface normal
+vec2 rippleGrad(vec2 x) {
   float n0 = ripples(x);
   return vec2(ripples(x + vec2(0.15, 0.0)) - n0, ripples(x + vec2(0.0, 0.15)) - n0) / 0.15;
 }
@@ -693,6 +701,192 @@ void main() {
     vec3 rgb = mix(vec3(0.2, 0.55, 0.95), vec3(0.02, 0.12, 0.42), t);
     rgb = mix(rgb, vec3(0.85, 0.95, 1.0), 0.35 * smoothstep(0.5, 3.0, speed));
     float a = u_opacity * mix(0.6, 0.95, t) * smoothstep(u_minDepth, u_minDepth * 1.5, h);
+    col = vec4(rgb * a, a) + col * (1.0 - a);
+  }
+  if (col.a <= 0.0) discard;
+  o = col;
+}
+`;
+
+/**
+ * Shared by the stylized looks (contour, ukiyo-e, ink): bilinear depth lookup and the obstacle overlay used by the
+ * other looks. Needs CELL_HELPERS, v_cell and u_showObs.
+ */
+const STYLE_HELPERS = /* glsl */ `
+float H(ivec2 c) { c = clamp(c, ivec2(0), u_size - 1); return S(c).r; }
+// depth interpolated between cell centres (centres sit at +0.5), as in WATER_FS
+float depthAt(vec2 cell) {
+  vec2 p = cell - 0.5;
+  ivec2 i = ivec2(floor(p));
+  vec2 f = p - floor(p);
+  return mix(mix(H(i), H(i + ivec2(1, 0)), f.x), mix(H(i + ivec2(0, 1)), H(i + ivec2(1, 1)), f.x), f.y);
+}
+// premultiplied obstacle highlight (red = blocked, orange = bed raised, teal = bed lowered), copied from WATER_FS
+vec4 obstacleOverlay(ivec2 c) {
+  vec4 col = vec4(0.0);
+  if (u_showObs > 0.5) {
+    vec4 b = B(c);
+    float dz = b.r - b.a;
+    if (b.g > 0.5) col = vec4(0.85, 0.2, 0.2, 1.0) * 0.55;
+    else if (dz > 0.05) col = vec4(1.0, 0.6, 0.1, 1.0) * 0.45 * clamp(dz / 1.0, 0.4, 1.0);
+    else if (dz < -0.05) col = vec4(0.1, 0.9, 0.8, 1.0) * 0.45;
+  }
+  return col;
+}
+`;
+
+/**
+ * "Contour" look: a topographic map of the water. Depth is quantised into bands u_bandStep metres deep, each a flat
+ * colour on a light-to-dark blue ramp, with thin isolines at the band boundaries. Isoline width is kept at about one
+ * screen pixel by measuring the distance to the boundary in units of fwidth (how much h / u_bandStep changes per
+ * pixel); where bands get narrower than a few pixels the lines fade out instead of filling the area. The water's
+ * edge is a hard cut at the Show depth cutoff; the film just below it gets a faint dark tint. Foam is thresholded
+ * into solid white shapes. Single pass, premultiplied alpha.
+ */
+export const WATER_CONTOUR_FS = `${HEAD}
+${CELL_HELPERS}
+in vec2 v_cell;
+uniform float u_minDepth;
+uniform float u_opacity;
+uniform float u_showObs;
+uniform float u_bandStep;  // band depth in metres
+uniform sampler2D u_foam;
+out vec4 o;
+${STYLE_HELPERS}
+const float MAX_BANDS = 8.0;  // deeper water stays in the darkest band
+const vec3 SHALLOW = vec3(0.812, 0.910, 0.953);  // #cfe8f3
+const vec3 DEEP = vec3(0.031, 0.345, 0.620);     // #08589e
+const vec3 INK = vec3(0.03, 0.19, 0.42);
+void main() {
+  float h = depthAt(v_cell);
+  ivec2 c = clamp(ivec2(floor(v_cell)), ivec2(0), u_size - 1);
+  vec4 col = obstacleOverlay(c);
+  if (h >= u_minDepth) {
+    float x = h / u_bandStep;
+    float band = min(floor(x), MAX_BANDS);
+    float k = band / MAX_BANDS;
+    vec3 rgb = mix(SHALLOW, DEEP, k);
+    // distance (in band units) to the nearest boundary above zero depth, and its width in pixels
+    float w = max(fwidth(x), 1e-5);
+    float d = abs(x - max(floor(x + 0.5), 1.0));
+    float line = (1.0 - smoothstep(0.5 * w, 1.5 * w, d)) * (1.0 - smoothstep(0.15, 0.4, w));
+    // dark lines over the pale bands, white over the dark ones
+    rgb = mix(rgb, mix(INK, vec3(1.0), step(0.5, k)), 0.85 * line);
+    float foam = step(0.4, texture(u_foam, v_cell / vec2(u_size)).r);
+    rgb = mix(rgb, vec3(1.0), foam);
+    float a = u_opacity * mix(0.8, 0.95, k);
+    col = vec4(rgb * a, a) + col * (1.0 - a);
+  } else if (h >= u_minDepth * 0.3) {
+    col = vec4(INK, 1.0) * 0.12 + col * 0.88;  // wet fringe below the cutoff
+  }
+  if (col.a <= 0.0) discard;
+  o = col;
+}
+`;
+
+/**
+ * "Ukiyo-e" look, after woodblock prints such as Hokusai's waves: three flat indigo cel bands of depth with hard
+ * transitions, a thin dark navy outline along the water's edge, and hard-edged white crests wherever there is foam
+ * or the flow is fast. Crest thresholds are broken up by world-anchored value noise so they form clumps rather than
+ * following cell outlines. No lighting, Fresnel or ripples: flat colour only. Single pass, premultiplied alpha.
+ */
+export const WATER_UKIYOE_FS = `${HEAD}
+${CELL_HELPERS}
+in vec2 v_cell;
+uniform float u_minDepth;
+uniform float u_opacity;
+uniform float u_showObs;
+uniform sampler2D u_foam;
+uniform vec2 u_cellOrigin;  // grid origin in world cells (mod 4096), anchors the crest noise to the ground
+out vec4 o;
+${STYLE_HELPERS}
+${NOISE_HELPERS}
+const vec3 PALE = vec3(0.659, 0.784, 0.847);  // #a8c8d8
+const vec3 MID = vec3(0.239, 0.431, 0.561);   // #3d6e8f
+const vec3 DEEP = vec3(0.102, 0.227, 0.361);  // #1a3a5c
+const vec3 NAVY = vec3(0.04, 0.09, 0.2);
+const vec3 PAPER = vec3(0.949, 0.910, 0.835); // #f2e8d5
+void main() {
+  float h = depthAt(v_cell);
+  ivec2 c = clamp(ivec2(floor(v_cell)), ivec2(0), u_size - 1);
+  vec4 col = obstacleOverlay(c);
+  if (h >= u_minDepth) {
+    // cel bands: shallow below 0.2 m, mid to 0.8 m, deep beyond
+    vec3 rgb = mix(mix(PALE, MID, step(0.2, h)), DEEP, step(0.8, h));
+    rgb = mix(rgb, PAPER, 0.1);  // flat paper tint, as if printed on washi
+    // crests: foam, or fast flow (cell speed from the face fluxes, as in WATER_FS), with a noisy threshold
+    vec4 s = S(c);
+    float speed = s.r > 1e-3 ? length(s.gb) / s.r : 0.0;
+    float n = vnoise((v_cell + u_cellOrigin) * 0.35);
+    float foam = texture(u_foam, v_cell / vec2(u_size)).r;
+    float crest = max(step(0.45 + 0.3 * n, foam), step(2.0 + 1.5 * n, speed));
+    rgb = mix(rgb, vec3(1.0), crest);
+    // outline: the first ~1.5 px inside the edge, measured in pixels with fwidth so it is zoom independent
+    float e = (h - u_minDepth) / max(fwidth(h), 1e-6);
+    rgb = mix(rgb, NAVY, 1.0 - smoothstep(1.0, 1.6, e));
+    float a = u_opacity * 0.95;
+    col = vec4(rgb * a, a) + col * (1.0 - a);
+  }
+  if (col.a <= 0.0) discard;
+  o = col;
+}
+`;
+
+/**
+ * "Ink wash" look: a translucent single-hue wash (paper white -> indigo) so the map shows through like a
+ * watercolour. Depth sets the ink density, t = 1 - exp(-h / 0.3 m); settled pools (moderate depth, nearly flat
+ * surface) collect extra pigment and fast flow thins it. The wet edge bleeds outward: just outside visible water, coverage is
+ * the fraction of 8 taps around the pixel that are at least Show depth deep, with the tap radius jittered by noise
+ * so the edge is irregular. Alpha is modulated
+ * +-10% by paper grain, and foam shows as faint soft white blotches. Grain and blotches use noise anchored to the
+ * ground (v_cell + u_cellOrigin) so they don't swim when the map pans. Single pass, premultiplied alpha.
+ */
+export const WATER_INK_FS = `${HEAD}
+${CELL_HELPERS}
+in vec2 v_cell;
+uniform float u_minDepth;
+uniform float u_opacity;
+uniform float u_showObs;
+uniform float u_dx;
+uniform sampler2D u_foam;
+uniform vec2 u_cellOrigin;  // grid origin in world cells (mod 4096), anchors grain and bleed noise to the ground
+out vec4 o;
+${STYLE_HELPERS}
+${NOISE_HELPERS}
+const vec3 PAPER = vec3(0.97, 0.96, 0.93);
+const vec3 INDIGO = vec3(0.173, 0.243, 0.439);  // #2c3e70
+void main() {
+  vec2 world = v_cell + u_cellOrigin;
+  float h = depthAt(v_cell);
+  ivec2 c = clamp(ivec2(floor(v_cell)), ivec2(0), u_size - 1);
+  vec4 col = obstacleOverlay(c);
+
+  // bleed: fraction of 8 taps on a ring (radius 1.5 cells or 3 px, whichever is larger, jittered by noise) that are
+  // at least Show depth deep. Only visible water bleeds outward; a film entirely below the cutoff stays hidden.
+  float r = max(1.5, 3.0 * length(fwidth(v_cell))) * (0.6 + 0.8 * vnoise(world * 0.25));
+  float wet = 0.0;
+  for (int k = 0; k < 8; k++) {
+    float ang = float(k) * 0.7853982;
+    wet += step(u_minDepth, depthAt(v_cell + r * vec2(cos(ang), sin(ang))));
+  }
+  float cover = h >= u_minDepth ? 1.0 : smoothstep(0.0, 0.6, wet / 8.0);
+
+  if (cover > 0.0) {
+    float t = 1.0 - exp(-h / 0.3);
+    // settled pools: surface slope |grad h| under ~1-5 cm per metre, depth 5-30 cm; fast water (0.3-2 m/s) thins out
+    float gx = H(c + ivec2(1, 0)) - H(c - ivec2(1, 0)), gy = H(c + ivec2(0, 1)) - H(c - ivec2(0, 1));
+    float grad = length(vec2(gx, gy)) / (2.0 * u_dx);
+    vec4 s = S(c);
+    float speed = s.r > 1e-3 ? length(s.gb) / s.r : 0.0;
+    float pool = (1.0 - smoothstep(0.01, 0.05, grad)) * smoothstep(0.05, 0.3, h);
+    float density = clamp(t + 0.3 * pool - 0.25 * smoothstep(0.3, 2.0, speed), 0.0, 1.0);
+    vec3 rgb = mix(PAPER, INDIGO, density);
+    float grain = 0.65 * vnoise(world * 0.9) + 0.35 * vnoise(world * 2.1 + 31.0);
+    float a = u_opacity * cover * mix(0.3, 0.8, density) * (1.0 + 0.2 * (grain - 0.5));
+    // foam: faint white blotches, foam thresholded against noise so the edges are soft and irregular
+    float foam = texture(u_foam, v_cell / vec2(u_size)).r;
+    float blotch = smoothstep(0.35, 0.6, foam * (0.6 + 0.8 * vnoise(world * 0.35 + 7.0)));
+    rgb = mix(rgb, vec3(1.0), 0.6 * blotch);
     col = vec4(rgb * a, a) + col * (1.0 - a);
   }
   if (col.a <= 0.0) discard;

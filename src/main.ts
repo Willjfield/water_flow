@@ -12,12 +12,12 @@ setWorkerUrl(workerUrl);
 
 // Entry point: builds the map, adds the WaterLayer, binds the control panel to `params` and handles the
 // pour / box interactions. `params` is shared by reference with the layer, which reads it every frame.
-const BASEMAP = 'style_aerial.json'
-//const BASEMAP = 'https://tiles.openfreemap.org/styles/positron';
+//const BASEMAP = 'style_aerial.json'
+const BASEMAP = 'https://api.maptiler.com/maps/01a2290f-d3e2-7c77-8035-15079bb41b9e/style.json?key=83SLYWLkWWYLASofPDfW';
 
 const params: SimParams = {
   mode: 'rain',
-  rainMmPerHr: 100,
+  rainMmPerHr: 400,
   pourMmPerS: 50,
   brushRadiusM: 25,
   simSpeed: 25,
@@ -25,7 +25,7 @@ const params: SimParams = {
   manningN: 0.035,
   minDepthM: 0.01,
   opacity: 0.85,
-  look: 'clear',
+  look: 'simple',
   particles: true,
   showObstacles: false,
   seaSink: true,
@@ -64,9 +64,11 @@ async function resolveObstacleSource(g: Grid): Promise<ObstacleSource | null> {
 const map = new MlMap({
   container: 'map',
   style: BASEMAP,
-  center: [-4.4977, 55.9240] as [number, number],
-  zoom: 12,
-  maxPitch: 45,
+  center: [-4.285252,55.868927] as [number, number],
+  zoom: 15.85,
+  maxPitch: 80,
+  pitch:54,
+  bearing:-36,
   hash: true,
   attributionControl: { compact: true },
 });
@@ -227,7 +229,7 @@ function init3dBuildings() {
   if (!layers.length) return;
   const input = $<HTMLInputElement>('buildings3d');
   const apply = () => layers.forEach((l) => map.setPaintProperty(l.id, 'fill-extrusion-opacity', input.checked ? l.opacity : 0));
-  input.checked = false;
+  input.checked = true;
   input.addEventListener('change', apply);
   apply();
   $('buildings3d-row').hidden = false;

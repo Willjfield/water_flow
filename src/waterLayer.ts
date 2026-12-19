@@ -31,7 +31,7 @@ import { type ObstacleRaster, type ObstacleSource, rasterizeObstacles } from './
 import { MAX_CUT_M } from './channels';
 import * as S from './shaders';
 
-export type Mode = 'rain' | 'pour' | 'box';
+export type Mode = 'rain' | 'pour' | 'box' | 'culvert' | 'drain';
 export type WaterLook = 'simple' | 'clear' | 'muddy' | 'contour' | 'ukiyoe' | 'ink';
 /** Two-pass transmittance looks (WATER_REAL_FS). */
 type RealLook = 'clear' | 'muddy';
@@ -106,6 +106,12 @@ const PARTICLE_MAX_AGE = 240;  // frames
 const CONTOUR_BAND_M = 0.25;  // depth of each colour band in the Contour look, metres
 /** Foam is kept in any wet cell, independent of the Show depth display cutoff. */
 const FOAM_MIN_DEPTH_M = 0.001;
+/** Bed lowering for drawn culvert conduits (metres, still clamped by MAX_CUT_M). */
+export const CULVERT_DEPTH_M = 2.0;
+/** Physical width of a drawn culvert conduit (metres; min 2.2 cells so diagonals stay 4-connected). */
+export const CULVERT_WIDTH_M = 3.0;
+/** Fixed water removal rate inside drawn drain polygons (metres of depth per second). */
+export const DRAIN_RATE_M_S = 0.5;
 
 export class WaterLayer implements CustomLayerInterface {
   readonly id = 'water-sim';
@@ -139,6 +145,8 @@ export class WaterLayer implements CustomLayerInterface {
   private dummyObs!: WebGLTexture;
   private ovTex: WebGLTexture | null = null;  // R32F bridge/channel bed override
   private dummyOv!: WebGLTexture;
+  private maskTex: WebGLTexture | null = null;  // R8 user-drawn mask: bit 0 = conduit (1), bit 1 = sink (2)
+  private dummyMask!: WebGLTexture;
   private sampler: DemPromise = Promise.resolve(null);
   private reduce: Target[] = [];  // reduction pyramid, each level 1/4 the size of the last, ending at 1x1
   private particles: PingPong | null = null;
@@ -151,6 +159,7 @@ export class WaterLayer implements CustomLayerInterface {
   private pending: PendingGrid | null = null;  // a finished rebuild(), applied in the next prerender()
   private pendingObs: { grid: Grid; data: ObstacleRaster | null } | null = null;
   private bedDirty = false;
+  private maskDirty = false;
   private clearRequested = false;
   /** Stats no longer describe the water state; keep drawing (even when paused) until a fresh readback lands. */
   private statsDirty = false;
@@ -166,6 +175,10 @@ export class WaterLayer implements CustomLayerInterface {
   pourAt: LngLat | null = null;
   /** opposite corners of the box that pours in 'box' mode */
   pourBox: [LngLat, LngLat] | null = null;
+  /** user-drawn culvert conduit segments (burned into the bed) */
+  culvertLines: [LngLat, LngLat][] = [];
+  /** user-drawn drain sink polygons (remove water at DRAIN_RATE_M_S) */
+  drainPolys: LngLat[][] = [];
   obstacleSource: ObstacleSource | null = null;
   stats: SimStats = { status: 'starting', obstacles: 'off', substeps: 0, dt: 0, speed: 0, maxDepth: 0, volume: 0, wetCells: 0, simTime: 0 };
   onStats?: (s: SimStats) => void;
@@ -223,6 +236,7 @@ export class WaterLayer implements CustomLayerInterface {
         // (0, 128, 0) = not blocked, dz 0, n from the slider; 1e9 = NO_OVERRIDE.
     this.dummyObs = createTexture(gl, 1, 1, { internal: gl.RGBA8, format: gl.RGBA, type: gl.UNSIGNED_BYTE, data: new Uint8Array([0, 128, 0, 255]) });
     this.dummyOv = createTexture(gl, 1, 1, { internal: gl.R32F, format: gl.RED, type: gl.FLOAT, data: new Float32Array([1e9]) });
+    this.dummyMask = createTexture(gl, 1, 1, { internal: gl.R8, format: gl.RED, type: gl.UNSIGNED_BYTE, data: new Uint8Array([0]) });
         // 16 bytes = one RGBA32F texel; STREAM_READ hints that the GPU writes it and the CPU reads it
     this.pbo = gl.createBuffer()!;
     gl.bindBuffer(gl.PIXEL_PACK_BUFFER, this.pbo);
@@ -243,8 +257,10 @@ export class WaterLayer implements CustomLayerInterface {
     this.reduce.forEach((r) => r.dispose());
     if (this.obsTex) gl.deleteTexture(this.obsTex);
     if (this.ovTex) gl.deleteTexture(this.ovTex);
+    if (this.maskTex) gl.deleteTexture(this.maskTex);
     gl.deleteTexture(this.dummyObs);
     gl.deleteTexture(this.dummyOv);
+    gl.deleteTexture(this.dummyMask);
     Object.values(this.progs ?? {}).forEach((p) => p.dispose());
     Object.values(this.stylized ?? {}).forEach((p) => p.dispose());
     this.buffers.forEach((b) => gl.deleteBuffer(b));
@@ -320,12 +336,33 @@ export class WaterLayer implements CustomLayerInterface {
   reset() {
     this.clearRequested = true;
     this.stats.simTime = 0;
+    this.pourBox = null;
+    if (this.culvertLines.length || this.drainPolys.length) {
+      this.culvertLines = [];
+      this.drainPolys = [];
+      this.maskDirty = true;
+      this.bedDirty = true;
+    }
     this.map.triggerRepaint();
   }
 
   markBedDirty() {
     this.bedDirty = true;
     this.map.triggerRepaint();
+  }
+
+  /** Re-rasterise culvert/drain drawings into the mask texture and rebuild the bed on the next frame. */
+  markDrawingsDirty() {
+    this.maskDirty = true;
+    this.bedDirty = true;
+    this.map.triggerRepaint();
+  }
+
+  clearDrawings() {
+    if (!this.culvertLines.length && !this.drainPolys.length) return;
+    this.culvertLines = [];
+    this.drainPolys = [];
+    this.markDrawingsDirty();
   }
 
   private setStatus(s: string) {
@@ -401,6 +438,7 @@ export class WaterLayer implements CustomLayerInterface {
     this.demZoom = p.demZoom;
     this.sampler = p.sampler;
     this.setObstacles(p.obs);
+    this.updateMask();
     this.reduce = [];
         // reduction pyramid: ceil(/4) per level until 1x1, e.g. 1500x900 -> 375x225 -> 94x57 -> ... -> 1x1
     for (let w = g.nx, h = g.ny; ;) {
@@ -423,11 +461,64 @@ export class WaterLayer implements CustomLayerInterface {
     this.bedDirty = true;
   }
 
-    /** BED_FS: combine DEM, obstacles and override into the bed texture the solver reads. */
+  /** Rasterise user-drawn culvert lines (bit 0 = 1) and drain polygons (bit 1 = 2) into an R8 grid mask. */
+  private updateMask() {
+    const gl = this.gl, g = this.grid;
+    this.maskDirty = false;
+    if (this.maskTex) { gl.deleteTexture(this.maskTex); this.maskTex = null; }
+    if (!g || (!this.culvertLines.length && !this.drainPolys.length)) return;
+
+    const canvas = new OffscreenCanvas(g.nx, g.ny);
+    const ctx = canvas.getContext('2d', { willReadFrequently: true })!;
+    ctx.fillStyle = 'rgb(0,0,0)';
+    ctx.fillRect(0, 0, g.nx, g.ny);
+    // Additive blend keeps conduit (R) and sink (G) channels independent when they overlap.
+    ctx.globalCompositeOperation = 'lighter';
+    const toCell = (ll: LngLat) => {
+      const m = MercatorCoordinate.fromLngLat(ll);
+      return [(m.x - g.x0) / g.cell, (m.y - g.y0) / g.cell] as const;
+    };
+    if (this.culvertLines.length) {
+      ctx.strokeStyle = 'rgb(255,0,0)';
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      ctx.lineWidth = Math.max(2.2, CULVERT_WIDTH_M / g.dx);
+      ctx.beginPath();
+      for (const [a, b] of this.culvertLines) {
+        const [ax, ay] = toCell(a), [bx, by] = toCell(b);
+        ctx.moveTo(ax, ay);
+        ctx.lineTo(bx, by);
+      }
+      ctx.stroke();
+    }
+    if (this.drainPolys.length) {
+      ctx.fillStyle = 'rgb(0,255,0)';
+      for (const poly of this.drainPolys) {
+        if (poly.length < 3) continue;
+        ctx.beginPath();
+        poly.forEach((ll, i) => {
+          const [x, y] = toCell(ll);
+          if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+        });
+        ctx.closePath();
+        ctx.fill();
+      }
+    }
+    const rgba = ctx.getImageData(0, 0, g.nx, g.ny).data;
+    const mask = new Uint8Array(g.nx * g.ny);
+    for (let i = 0, j = 0; i < mask.length; i++, j += 4) {
+      const v = (rgba[j] >= 128 ? 1 : 0) | (rgba[j + 1] >= 128 ? 2 : 0);
+      if (v) mask[i] = v;
+    }
+    this.maskTex = createTexture(gl, g.nx, g.ny, { internal: gl.R8, format: gl.RED, type: gl.UNSIGNED_BYTE, data: mask });
+  }
+
+    /** BED_FS: combine DEM, obstacles, override and culvert mask into the bed texture the solver reads. */
   private computeBed() {
     this.progs.bed.use().tex('u_dem', 0, this.dem!.tex).tex('u_obs', 1, this.obsTex ?? this.dummyObs)
-      .tex('u_ov', 2, this.ovTex ?? this.dummyOv)
-      .f('u_useObs', this.obsTex ? 1 : 0).f('u_useOv', this.ovTex && this.params.openBridges ? 1 : 0).f('u_maxCut', MAX_CUT_M).f('u_baseN', this.params.manningN);
+      .tex('u_ov', 2, this.ovTex ?? this.dummyOv).tex('u_mask', 3, this.maskTex ?? this.dummyMask)
+      .f('u_useObs', this.obsTex ? 1 : 0).f('u_useOv', this.ovTex && this.params.openBridges ? 1 : 0)
+      .f('u_maxCut', MAX_CUT_M).f('u_culvertCut', CULVERT_DEPTH_M).f('u_baseN', this.params.manningN);
     this.fullscreen(this.bed!);
     this.bedDirty = false;
   }
@@ -503,8 +594,10 @@ export class WaterLayer implements CustomLayerInterface {
       this.bindCell(this.progs.flux, st.read.tex).f('u_dt', dt).f('u_dx', g.dx).f('u_theta', 0.8).f('u_vmax', 15);
       this.fullscreen(st.write);
       st.swap();
-      this.bindCell(this.progs.depth, st.read.tex).f('u_dt', dt).f('u_dx', g.dx).f('u_rain', rain)
-        .f4('u_pour', ...pour).f4('u_box', ...box).f('u_boxRate', boxRate).f('u_infil', p.infilMmPerHr / 1000 / 3600).f('u_seaSink', p.seaSink ? 1 : 0);
+      this.bindCell(this.progs.depth, st.read.tex).tex('u_mask', 2, this.maskTex ?? this.dummyMask)
+        .f('u_dt', dt).f('u_dx', g.dx).f('u_rain', rain)
+        .f4('u_pour', ...pour).f4('u_box', ...box).f('u_boxRate', boxRate)
+        .f('u_infil', p.infilMmPerHr / 1000 / 3600).f('u_seaSink', p.seaSink ? 1 : 0).f('u_drainRate', DRAIN_RATE_M_S);
       this.fullscreen(st.write);
       st.swap();
     }
@@ -595,7 +688,7 @@ export class WaterLayer implements CustomLayerInterface {
         // grid/obstacles/bed, a reset, or a drawKey change.
     const view = !isRealLook(pr.look) ? '' : `${this.map.getPitch().toFixed(1)}|${this.map.getBearing().toFixed(1)}`;
     const drawKey = `${pr.minDepthM}|${pr.opacity}|${pr.showObstacles}|${pr.particles}|${pr.look}|${view}`;
-    const changed = !pr.paused || !!this.pending || !!this.pendingObs || this.clearRequested || this.bedDirty || drawKey !== this.drawKey;
+    const changed = !pr.paused || !!this.pending || !!this.pendingObs || this.clearRequested || this.maskDirty || this.bedDirty || drawKey !== this.drawKey;
     this.drawKey = drawKey;
     try {
       if (this.pending) { this.applyPending(this.pending); this.pending = null; this.invalidateStats(); }
@@ -611,6 +704,7 @@ export class WaterLayer implements CustomLayerInterface {
         this.clearRequested = false;
         this.invalidateStats();
       }
+      if (this.maskDirty) this.updateMask();
       if (this.bedDirty) this.computeBed();
       const now = performance.now();
             // real seconds since the last frame, capped at 1/20 s so a stall (hidden tab, slow load) doesn't
@@ -671,8 +765,9 @@ export class WaterLayer implements CustomLayerInterface {
     gl.bindVertexArray(this.quadVao);
 
     const pr = this.params;
+    const maskTex = this.maskTex ?? this.dummyMask;
     if (pr.look === 'simple') {
-      this.bindCell(this.progs.water, this.state.read.tex).m4('u_matrix', m).f2('u_gridSize', g.nx, g.ny)
+      this.bindCell(this.progs.water, this.state.read.tex).tex('u_mask', 2, maskTex).m4('u_matrix', m).f2('u_gridSize', g.nx, g.ny)
         .f('u_minDepth', pr.minDepthM).f('u_opacity', pr.opacity).f('u_showObs', pr.showObstacles ? 1 : 0);
       gl.drawArrays(gl.TRIANGLES, 0, 6);
     } else if (isRealLook(pr.look)) {
@@ -684,7 +779,7 @@ export class WaterLayer implements CustomLayerInterface {
                 // (at bearing 0 the camera sits south of its target, looking north)
         .f3('u_view', -Math.sin(b) * Math.sin(t), -Math.cos(b) * Math.sin(t), Math.cos(t))
         .f3('u_sun', ...SUN).f3('u_sigma', ...sigma).f3('u_body', ...body).f3('u_sky', ...SKY)
-        .tex('u_foam', 2, this.foam!.read.tex).f('u_time', (performance.now() - this.t0) / 1000)
+        .tex('u_foam', 2, this.foam!.read.tex).tex('u_mask', 3, maskTex).f('u_time', (performance.now() - this.t0) / 1000)
                 // ripple pattern anchored to world cells (wrapped at 4096 for float precision); wavelength
                 // max(1 m, 2 cells)
         .f2('u_cellOrigin', mod(g.x0 / g.cell, 4096), mod(g.y0 / g.cell, 4096)).f('u_rippleCells', Math.max(1, 2 * g.dx) / g.dx);
@@ -701,7 +796,7 @@ export class WaterLayer implements CustomLayerInterface {
       // artistic looks: one premultiplied-alpha pass, no multiply pass (they don't model light through the water)
       this.bindCell(this.stylized[pr.look], this.state.read.tex).m4('u_matrix', m).f2('u_gridSize', g.nx, g.ny)
         .f('u_minDepth', pr.minDepthM).f('u_opacity', pr.opacity).f('u_showObs', pr.showObstacles ? 1 : 0).f('u_dx', g.dx)
-        .tex('u_foam', 2, this.foam!.read.tex).f2('u_cellOrigin', mod(g.x0 / g.cell, 4096), mod(g.y0 / g.cell, 4096))
+        .tex('u_foam', 2, this.foam!.read.tex).tex('u_mask', 3, maskTex).f2('u_cellOrigin', mod(g.x0 / g.cell, 4096), mod(g.y0 / g.cell, 4096))
         .f('u_bandStep', CONTOUR_BAND_M);
       gl.drawArrays(gl.TRIANGLES, 0, 6);
     }

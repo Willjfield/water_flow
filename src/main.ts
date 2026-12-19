@@ -276,7 +276,11 @@ function pointerUp() {
   boxStart = boxDraft = null;
   updateBrush();
 }
-map.on('mousedown', (e) => { if (params.mode !== 'rain' && e.originalEvent.button === 0) pointerDown(e.lngLat); });
+let lastTouch = 0;
+map.on('mousedown', (e) => {
+  if (performance.now() - lastTouch < 500) return;
+  if (params.mode !== 'rain' && e.originalEvent.button === 0) pointerDown(e.lngLat);
+});
 map.on('mousemove', (e) => pointerMove(e.lngLat));
 map.on('mouseup', pointerUp);
 map.on('dblclick', (e) => {
@@ -286,7 +290,9 @@ map.on('dblclick', (e) => {
 canvas.addEventListener('mouseleave', () => { pointerUp(); hoverAt = null; updateBrush(); });
 map.on('touchstart', (e) => {
   if (params.mode === 'rain' || e.points.length !== 1) return;
+  lastTouch = performance.now();
   e.preventDefault();
+  e.originalEvent.preventDefault();
   pointerDown(e.lngLat);
 });
 map.on('touchmove', (e) => { if (pouring || boxStart) pointerMove(e.lngLat); });

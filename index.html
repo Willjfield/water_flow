@@ -16,8 +16,10 @@
         <label><input type="radio" name="mode" value="rain" checked />Rain</label>
         <label><input type="radio" name="mode" value="pour" />Pour</label>
         <label><input type="radio" name="mode" value="box" />Box</label>
+        <label><input type="radio" name="mode" value="culvert" />Culvert</label>
+        <label><input type="radio" name="mode" value="drain" />Drain</label>
       </fieldset>
-      <p class="hint">Pour: hold the mouse on the map. Box: drag a rectangle; it pours until cleared. <kbd>P</kbd> cycles mode, <kbd>Space</kbd> pauses, <kbd>R</kbd> resets.</p>
+      <p class="hint">Pour: hold mouse. Box: drag rectangle. Culvert: click points to chain segments (<kbd>Esc</kbd> ends). Drain: click vertices, double-click or <kbd>Enter</kbd> closes (<kbd>Esc</kbd> cancels). <kbd>P</kbd> mode, <kbd>Space</kbd> pause, <kbd>R</kbd> reset.</p>
       <div class="row"><label for="rain" data-tip="Rain falling evenly over the whole simulated area (Rain mode). About 2–10 mm/h is light rain, 50 mm/h is a severe storm, and 100 mm/h or more is an extreme cloudburst.">Rain rate</label><input id="rain" type="range" min="1" max="500" /><output id="rain-val"></output></div>
       <div class="row"><label for="pour" data-tip="How fast water is added in Pour and Box modes, as water depth per second over the brush circle or box. 50 mm/s adds 5 cm of water per second.">Pour rate</label><input id="pour" type="range" min="1" max="1000" /><output id="pour-val"></output></div>
       <div class="row"><label for="brush" data-tip="Radius of the circle under the cursor where Pour mode adds water. The circle is outlined on the map in Pour mode.">Brush radius</label><input id="brush" type="range" min="3" max="500" /><output id="brush-val"></output></div>
@@ -55,7 +57,7 @@
         <label data-tip="Remove water that reaches ground at or below sea level (0 m), so the sea acts as a drain."><input id="seasink" type="checkbox" /> Sea sink</label>
         <label data-tip="Cut bridge decks that the elevation data records over rivers and streams, so they don't dam the water. Uses OSM waterways, water areas and bridges."><input id="openbridges" type="checkbox" /> Open bridges</label>
       </div>
-      <div class="buttons"><button id="pause">Pause</button><button id="reset">Reset</button><button id="clearbox" hidden>Clear box</button></div>
+      <div class="buttons"><button id="pause">Pause</button><button id="reset">Reset</button><button id="clearbox" hidden>Clear box</button><button id="cleardrawings" hidden>Clear drawings</button></div>
       <div id="stats"></div>
     </aside>
     <script type="module" src="/src/main.ts"></script>

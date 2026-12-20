@@ -36,4 +36,4 @@ then add the path to `public/obstacles/index.json`. The pipeline (`scripts/build
 
 ## Controls
 
-Mode (Rain/Pour, `P`), rain rate, pour rate, brush radius, sim speed, infiltration, Manning n, minimum visible depth, obstacle source, cell size, particles, obstacle overlay, keep water on move, sea sink (drain cells at or below 0 m), Pause (`Space`), Reset (`R`).
+Mode (Rain/Pour/Box/Culvert/Drain, `P`), rain rate, pour rate, brush radius, sim speed, infiltration, Manning n, minimum visible depth, obstacle source, water look, cell size, 3D buildings, particles, obstacle overlay, keep water on move, sea sink (drain cells at or below 0 m), open bridges, Pause (`Space`), Reset (`R`), Clear box, Clear drawings. In Culvert mode, click points to chain underground conduit segments (`Esc` or double-click ends the chain); in Drain mode, click vertices and double-click or press `Enter` to close a drain polygon (`Esc` cancels).

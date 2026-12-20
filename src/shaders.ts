@@ -68,6 +68,13 @@ vec2 cellVel(ivec2 c, vec4 s) {
 }
 `;
 
+// User-drawn drainage mask (R8): bit 0 (1) = culvert conduit, bit 1 (2) = drain sink.
+// Clamping to textureSize - 1 keeps the 1x1 dummyMask (value 0) valid when no features are drawn.
+const MASK_HELPER = /* glsl */ `
+uniform sampler2D u_mask;
+int maskAt(ivec2 c) { return int(round(texelFetch(u_mask, min(c, textureSize(u_mask, 0) - 1), 0).r * 255.0)); }
+`;
+
 // DEM_VS/DEM_FS: one unit quad per *requested* DEM tile, positioned at that tile's extent in
 // grid cells so the rasteriser touches exactly the cells it covers. If the requested tile was
 // missing, the image bound is an ancestor tile ("overzoom"): the fragment shader maps each
@@ -123,9 +130,11 @@ export const BED_FS = `${HEAD}
 uniform sampler2D u_dem;
 uniform sampler2D u_obs;
 uniform sampler2D u_ov;  // absolute bed override (bridge breaching); huge = none
+${MASK_HELPER}
 uniform float u_useObs;
 uniform float u_useOv;
 uniform float u_maxCut;
+uniform float u_culvertCut;
 uniform float u_baseN;
 out vec4 o;
 void main() {
@@ -138,6 +147,11 @@ void main() {
     // the background byte 128 means dz = 0; the range is about +/-6.4 m in 5 cm steps
   float dz = u_useObs * (ob.g - 128.0) * 0.05;
   float n = (u_useObs > 0.5 && ob.b > 0.5) ? ob.b / 1000.0 : u_baseN;
+  if ((maskAt(c) & 1) != 0) {
+    base = max(base - u_culvertCut, dem - u_maxCut);
+    blocked = 0.0;
+    dz = min(dz, 0.0);
+  }
   o = vec4(base + dz, blocked, n, dem);
     // .a keeps the raw DEM: the sea sink tests it (so burned channels don't count as sea) and the
     // obstacle overlay shows .r - .a, i.e. how much the obstacles/override moved the bed.
@@ -230,6 +244,7 @@ void main() {
 // outfall) is synthesised as a negative inflow, so water can leave through all four sides.
 export const DEPTH_FS = `${HEAD}
 ${CELL_HELPERS}
+${MASK_HELPER}
 uniform float u_dt;
 uniform float u_dx;
 uniform float u_rain;     // m/s over the whole grid
@@ -238,6 +253,7 @@ uniform vec4 u_box;       // xy min, zw max (cells)
 uniform float u_boxRate;  // m/s inside u_box
 uniform float u_infil;    // m/s
 uniform float u_seaSink;  // 1 = cells with DEM <= 0 drain
+uniform float u_drainRate;  // m/s removed inside drain polygons
 out vec4 o;
 void main() {
   ivec2 c = ivec2(gl_FragCoord.xy);
@@ -260,6 +276,7 @@ void main() {
     if (all(greaterThanEqual(p, u_box.xy)) && all(lessThanEqual(p, u_box.zw))) src += u_boxRate;
   }
   h += u_dt * (src - u_infil);
+  if ((maskAt(c) & 2) != 0) h = max(h - u_drainRate * u_dt, 0.0);
     // sinks: blocked cells never hold water; with the sea sink on, any cell whose raw DEM is at or below
     // 0 m drains instantly, so the sea acts as an infinite outfall. max() also absorbs the case where
     // infiltration asks for more water than the cell holds (it is a capped constant rate).
@@ -554,6 +571,7 @@ float vnoise(vec2 x) {
  */
 export const WATER_REAL_FS = `${HEAD}
 ${CELL_HELPERS}
+${MASK_HELPER}
 in vec2 v_cell;
 uniform float u_pass;
 uniform float u_minDepth;
@@ -630,6 +648,10 @@ void main() {
     float foam = cover * 0.8 * smoothstep(0.35, 1.0, texture(u_foam, v_cell / vec2(u_size)).r * (0.5 + fn));
     trans *= 1.0 - 0.85 * foam;
     add = mix(add, vec3(0.9, 0.92, 0.93), foam);
+    if ((maskAt(c) & 1) != 0) {
+      trans = mix(vec3(1.0), trans, 0.45);
+      add = mix(add, vec3(0.32, 0.28, 0.40) * cover, 0.65) * 0.55;
+    }
   }
   // wet ground is darker, both at the soaked fringe and under the water itself
   trans *= mix(1.0, 0.72, damp);
@@ -674,6 +696,7 @@ void main() {
 // (1 - exp(-h / 0.6 m)), whitens with speed, and the obstacle overlay sits underneath the water.
 export const WATER_FS = `${HEAD}
 ${CELL_HELPERS}
+${MASK_HELPER}
 in vec2 v_cell;
 uniform float u_minDepth;
 uniform float u_opacity;
@@ -701,6 +724,10 @@ void main() {
     vec3 rgb = mix(vec3(0.2, 0.55, 0.95), vec3(0.02, 0.12, 0.42), t);
     rgb = mix(rgb, vec3(0.85, 0.95, 1.0), 0.35 * smoothstep(0.5, 3.0, speed));
     float a = u_opacity * mix(0.6, 0.95, t) * smoothstep(u_minDepth, u_minDepth * 1.5, h);
+    if ((maskAt(c) & 1) != 0) {
+      rgb = mix(vec3(0.45, 0.40, 0.56), vec3(0.24, 0.20, 0.34), t);
+      a *= 0.55;
+    }
     col = vec4(rgb * a, a) + col * (1.0 - a);
   }
   if (col.a <= 0.0) discard;
@@ -745,6 +772,7 @@ vec4 obstacleOverlay(ivec2 c) {
  */
 export const WATER_CONTOUR_FS = `${HEAD}
 ${CELL_HELPERS}
+${MASK_HELPER}
 in vec2 v_cell;
 uniform float u_minDepth;
 uniform float u_opacity;
@@ -775,6 +803,7 @@ void main() {
     float foam = step(0.4, texture(u_foam, v_cell / vec2(u_size)).r);
     rgb = mix(rgb, vec3(1.0), foam);
     float a = u_opacity * mix(0.8, 0.95, k);
+    if ((maskAt(c) & 1) != 0) { rgb = mix(rgb, vec3(0.38, 0.34, 0.48), 0.7); a *= 0.55; }
     col = vec4(rgb * a, a) + col * (1.0 - a);
   } else if (h >= u_minDepth * 0.3) {
     col = vec4(INK, 1.0) * 0.12 + col * 0.88;  // wet fringe below the cutoff
@@ -792,6 +821,7 @@ void main() {
  */
 export const WATER_UKIYOE_FS = `${HEAD}
 ${CELL_HELPERS}
+${MASK_HELPER}
 in vec2 v_cell;
 uniform float u_minDepth;
 uniform float u_opacity;
@@ -825,6 +855,7 @@ void main() {
     float e = (h - u_minDepth) / max(fwidth(h), 1e-6);
     rgb = mix(rgb, NAVY, 1.0 - smoothstep(1.0, 1.6, e));
     float a = u_opacity * 0.95;
+    if ((maskAt(c) & 1) != 0) { rgb = mix(rgb, vec3(0.38, 0.34, 0.48), 0.7); a *= 0.55; }
     col = vec4(rgb * a, a) + col * (1.0 - a);
   }
   if (col.a <= 0.0) discard;
@@ -843,6 +874,7 @@ void main() {
  */
 export const WATER_INK_FS = `${HEAD}
 ${CELL_HELPERS}
+${MASK_HELPER}
 in vec2 v_cell;
 uniform float u_minDepth;
 uniform float u_opacity;
@@ -887,6 +919,7 @@ void main() {
     float foam = texture(u_foam, v_cell / vec2(u_size)).r;
     float blotch = smoothstep(0.35, 0.6, foam * (0.6 + 0.8 * vnoise(world * 0.35 + 7.0)));
     rgb = mix(rgb, vec3(1.0), 0.6 * blotch);
+    if ((maskAt(c) & 1) != 0) { rgb = mix(rgb, vec3(0.38, 0.34, 0.48), 0.7); a *= 0.55; }
     col = vec4(rgb * a, a) + col * (1.0 - a);
   }
   if (col.a <= 0.0) discard;

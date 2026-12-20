@@ -103,6 +103,37 @@ map.on('load', () => {
   map.addLayer({ id: 'pour-brush-fill', type: 'fill', source: 'pour-brush', paint: { 'fill-color': '#1b6fd1', 'fill-opacity': 0.08 } });
   map.addLayer({ id: 'pour-brush-casing', type: 'line', source: 'pour-brush', paint: { 'line-color': '#fff', 'line-width': 3.5, 'line-opacity': 0.9 } });
   map.addLayer({ id: 'pour-brush-line', type: 'line', source: 'pour-brush', paint: { 'line-color': '#0b4fa3', 'line-width': 2, 'line-dasharray': [3, 2] } });
+  map.addSource('drawings', { type: 'geojson', data: EMPTY });
+  map.addLayer({
+    id: 'drawings-drain-fill', type: 'fill', source: 'drawings',
+    filter: ['in', ['get', 'kind'], ['literal', ['drain', 'drain-draft']]],
+    paint: { 'fill-color': '#b83227', 'fill-opacity': 0.22 },
+  });
+  map.addLayer({
+    id: 'drawings-drain-line', type: 'line', source: 'drawings',
+    filter: ['==', ['get', 'kind'], 'drain'],
+    paint: { 'line-color': '#7f1d1d', 'line-width': 2 },
+  });
+  map.addLayer({
+    id: 'drawings-drain-draft-line', type: 'line', source: 'drawings',
+    filter: ['==', ['get', 'kind'], 'drain-draft'],
+    paint: { 'line-color': '#7f1d1d', 'line-width': 2, 'line-dasharray': [3, 2] },
+  });
+  map.addLayer({
+    id: 'drawings-culvert-casing', type: 'line', source: 'drawings',
+    filter: ['in', ['get', 'kind'], ['literal', ['culvert', 'culvert-draft']]],
+    paint: { 'line-color': '#fff', 'line-width': 4.5, 'line-opacity': 0.7 },
+  });
+  map.addLayer({
+    id: 'drawings-culvert-line', type: 'line', source: 'drawings',
+    filter: ['in', ['get', 'kind'], ['literal', ['culvert', 'culvert-draft']]],
+    paint: { 'line-color': '#2b2438', 'line-width': 2.5, 'line-dasharray': [3, 2] },
+  });
+  map.addLayer({
+    id: 'drawings-vertices', type: 'circle', source: 'drawings',
+    filter: ['==', ['get', 'kind'], 'vertex'],
+    paint: { 'circle-radius': 3.5, 'circle-color': '#fff', 'circle-stroke-width': 1.5, 'circle-stroke-color': '#2b2438' },
+  });
   updateBrush();
 });
 
@@ -116,6 +147,8 @@ let pouring = false;
 let hoverAt: LngLat | null = null;
 let boxStart: LngLat | null = null;
 let boxDraft: [LngLat, LngLat] | null = null;
+let culvertStart: LngLat | null = null;
+let drainDraft: LngLat[] = [];
 
 const EMPTY: GeoJSON.FeatureCollection = { type: 'FeatureCollection', features: [] };
 // approximate circle in lng/lat (111.32 km per degree of latitude; longitude shrinks by cos(lat))
@@ -131,16 +164,68 @@ function boxPolygon([a, b]: [LngLat, LngLat]): GeoJSON.Feature {
   const ring = [[a.lng, a.lat], [b.lng, a.lat], [b.lng, b.lat], [a.lng, b.lat], [a.lng, a.lat]];
   return { type: 'Feature', properties: {}, geometry: { type: 'Polygon', coordinates: [ring] } };
 }
+function lineFeature([a, b]: [LngLat, LngLat], kind: string): GeoJSON.Feature {
+  return { type: 'Feature', properties: { kind }, geometry: { type: 'LineString', coordinates: [[a.lng, a.lat], [b.lng, b.lat]] } };
+}
+function polyFeature(pts: LngLat[], kind: string): GeoJSON.Feature {
+  const ring = pts.map((p) => [p.lng, p.lat]);
+  ring.push(ring[0]);
+  return { type: 'Feature', properties: { kind }, geometry: { type: 'Polygon', coordinates: [ring] } };
+}
 function updateBrush() {
   const src = map.getSource<GeoJSONSource>('pour-brush');
-  if (!src) return;
-  const f: GeoJSON.Feature[] = [];
-  // matches WaterLayer's 1.5-cell minimum source radius
-  const radiusM = Math.max(params.brushRadiusM, 1.5 * (layer.stats.grid?.dx ?? 0));
-  if (params.mode === 'pour' && hoverAt) f.push(circlePolygon(hoverAt, radiusM));
-  const box = params.mode === 'box' ? boxDraft ?? layer.pourBox : null;
-  if (box) f.push(boxPolygon(box));
-  src.setData(f.length ? { type: 'FeatureCollection', features: f } : EMPTY);
+  if (src) {
+    const f: GeoJSON.Feature[] = [];
+    // matches WaterLayer's 1.5-cell minimum source radius
+    const radiusM = Math.max(params.brushRadiusM, 1.5 * (layer.stats.grid?.dx ?? 0));
+    if (params.mode === 'pour' && hoverAt) f.push(circlePolygon(hoverAt, radiusM));
+    const box = params.mode === 'box' ? boxDraft ?? layer.pourBox : null;
+    if (box) f.push(boxPolygon(box));
+    src.setData(f.length ? { type: 'FeatureCollection', features: f } : EMPTY);
+  }
+  const drawSrc = map.getSource<GeoJSONSource>('drawings');
+  if (drawSrc) {
+    const d: GeoJSON.Feature[] = [];
+    for (const seg of layer.culvertLines) d.push(lineFeature(seg, 'culvert'));
+    if (params.mode === 'culvert' && culvertStart) {
+      if (hoverAt) d.push(lineFeature([culvertStart, hoverAt], 'culvert-draft'));
+      d.push({ type: 'Feature', properties: { kind: 'vertex' }, geometry: { type: 'Point', coordinates: [culvertStart.lng, culvertStart.lat] } });
+    }
+    for (const poly of layer.drainPolys) if (poly.length >= 3) d.push(polyFeature(poly, 'drain'));
+    if (params.mode === 'drain' && drainDraft.length) {
+      const pts = hoverAt ? [...drainDraft, hoverAt] : drainDraft;
+      if (pts.length >= 3) d.push(polyFeature(pts, 'drain-draft'));
+      else if (pts.length === 2) d.push(lineFeature([pts[0], pts[1]], 'drain-draft'));
+      for (const p of drainDraft) {
+        d.push({ type: 'Feature', properties: { kind: 'vertex' }, geometry: { type: 'Point', coordinates: [p.lng, p.lat] } });
+      }
+    }
+    drawSrc.setData(d.length ? { type: 'FeatureCollection', features: d } : EMPTY);
+  }
+}
+
+function samePoint(a: LngLat, b: LngLat) {
+  return map.project(a).dist(map.project(b)) < 4;
+}
+function updateClearDrawingsBtn() {
+  const hasFeatures = layer.culvertLines.length > 0 || layer.drainPolys.length > 0 || culvertStart !== null || drainDraft.length > 0;
+  $('cleardrawings').hidden = params.mode !== 'culvert' && params.mode !== 'drain' && !hasFeatures;
+}
+function closeDrainDraft() {
+  if (drainDraft.length >= 3) {
+    layer.drainPolys.push(drainDraft);
+    layer.markDrawingsDirty();
+  }
+  drainDraft = [];
+  updateBrush();
+  updateClearDrawingsBtn();
+}
+function cancelDraft() {
+  if (!culvertStart && !drainDraft.length) return;
+  culvertStart = null;
+  drainDraft = [];
+  updateBrush();
+  updateClearDrawingsBtn();
 }
 
 function setMode(m: SimParams['mode']) {
@@ -148,14 +233,34 @@ function setMode(m: SimParams['mode']) {
   document.querySelectorAll<HTMLInputElement>('input[name=mode]').forEach((r) => (r.checked = r.value === m));
   canvas.classList.toggle('pour-mode', m !== 'rain');
   if (m === 'rain') map.dragPan.enable(); else map.dragPan.disable();
+  if (m === 'culvert' || m === 'drain') map.doubleClickZoom.disable(); else map.doubleClickZoom.enable();
   if (m !== 'pour') layer.pourAt = null;
+  culvertStart = null;
+  drainDraft = [];
   $('clearbox').hidden = m !== 'box';
+  updateClearDrawingsBtn();
   updateBrush();
 }
 
 function pointerDown(at: LngLat) {
   if (params.mode === 'pour') { pouring = true; layer.pourAt = at; }
   if (params.mode === 'box') { boxStart = at; boxDraft = [at, at]; }
+  if (params.mode === 'culvert') {
+    if (!culvertStart) {
+      culvertStart = at;
+    } else if (samePoint(culvertStart, at)) {
+      culvertStart = null;
+    } else {
+      layer.culvertLines.push([culvertStart, at]);
+      layer.markDrawingsDirty();
+      culvertStart = at;
+    }
+    updateClearDrawingsBtn();
+  }
+  if (params.mode === 'drain') {
+    if (!drainDraft.length || !samePoint(drainDraft[drainDraft.length - 1], at)) drainDraft.push(at);
+    updateClearDrawingsBtn();
+  }
   updateBrush();
 }
 function pointerMove(at: LngLat) {
@@ -171,13 +276,23 @@ function pointerUp() {
   boxStart = boxDraft = null;
   updateBrush();
 }
-map.on('mousedown', (e) => { if (params.mode !== 'rain' && e.originalEvent.button === 0) pointerDown(e.lngLat); });
+let lastTouch = 0;
+map.on('mousedown', (e) => {
+  if (performance.now() - lastTouch < 500) return;
+  if (params.mode !== 'rain' && e.originalEvent.button === 0) pointerDown(e.lngLat);
+});
 map.on('mousemove', (e) => pointerMove(e.lngLat));
 map.on('mouseup', pointerUp);
+map.on('dblclick', (e) => {
+  if (params.mode === 'drain') { e.preventDefault(); closeDrainDraft(); }
+  if (params.mode === 'culvert') { e.preventDefault(); cancelDraft(); }
+});
 canvas.addEventListener('mouseleave', () => { pointerUp(); hoverAt = null; updateBrush(); });
 map.on('touchstart', (e) => {
   if (params.mode === 'rain' || e.points.length !== 1) return;
+  lastTouch = performance.now();
   e.preventDefault();
+  e.originalEvent.preventDefault();
   pointerDown(e.lngLat);
 });
 map.on('touchmove', (e) => { if (pouring || boxStart) pointerMove(e.lngLat); });
@@ -273,13 +388,29 @@ pauseBtn.addEventListener('click', () => {
   pauseBtn.textContent = params.paused ? 'Resume' : 'Pause';
   map.triggerRepaint();
 });
-$<HTMLButtonElement>('reset').addEventListener('click', () => layer.reset());
+function resetSim() {
+  culvertStart = null;
+  drainDraft = [];
+  layer.reset();
+  updateBrush();
+  updateClearDrawingsBtn();
+}
+$<HTMLButtonElement>('reset').addEventListener('click', resetSim);
 $<HTMLButtonElement>('clearbox').addEventListener('click', () => { layer.pourBox = null; updateBrush(); });
+$<HTMLButtonElement>('cleardrawings').addEventListener('click', () => {
+  culvertStart = null;
+  drainDraft = [];
+  layer.clearDrawings();
+  updateBrush();
+  updateClearDrawingsBtn();
+});
 window.addEventListener('keydown', (e) => {
   if ((e.target as HTMLElement).tagName === 'INPUT' || (e.target as HTMLElement).tagName === 'SELECT') return;
-  if (e.key === 'p') setMode(({ rain: 'pour', pour: 'box', box: 'rain' } as const)[params.mode]);
+  if (e.key === 'p') setMode(({ rain: 'pour', pour: 'box', box: 'culvert', culvert: 'drain', drain: 'rain' } as const)[params.mode]);
   if (e.key === ' ') { e.preventDefault(); pauseBtn.click(); }
-  if (e.key === 'r') layer.reset();
+  if (e.key === 'r') resetSim();
+  if (e.key === 'Enter' && params.mode === 'drain' && drainDraft.length >= 3) { e.preventDefault(); closeDrainDraft(); }
+  if (e.key === 'Escape') cancelDraft();
 });
 // Help tooltips: every <label data-tip> gets a focusable "?" icon; the text is also attached as a hidden
 // aria-describedby element for screen readers.
